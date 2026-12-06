@@ -6,6 +6,18 @@
 # breaks variables and functions. Everything here is evidence capture:
 # no step may fail the job, and NO Google credentials are ever entered —
 # the probe stops at Google's sign-in screen.
+#
+# Iteration history:
+# - run 47660780985: fallback tap at 60% height hit body text (the real
+#   button sits at ~79%); inconclusive.
+# - run 47661157293: tap landed dead-center on the real button (found
+#   via uiautomator at 160,505) yet NO browser activity was ever started
+#   and the login page never changed. Chrome IS installed in the image.
+# - this run adds: rapid screenshots after the tap (catch transient
+#   toasts/dialogs), a second tap attempt (in case the first tap only
+#   focuses the translated WebView), and a CONTROL test that fires the
+#   desktop-auth VIEW intent directly through adb — separating "the app
+#   never fired an intent" from "this emulator cannot open a browser".
 set -x
 
 EV="$GITHUB_WORKSPACE/evidence"
@@ -47,9 +59,26 @@ fgpkg() {
     | grep -E 'topResumedActivity|mResumedActivity' | head -n 1 || true
 }
 
+find_login_button() {
+  # $1 = dump file; echoes coords or nothing
+  local c
+  c=$(center_of "$1" "Đăng nhập với Google") || c=""
+  if [ -z "$c" ]; then
+    c=$(center_of "$1" "Đăng nhập") || c=""
+  fi
+  printf '%s' "$c"
+}
+
 note "=== install ==="
 adb install -r "$GITHUB_WORKSPACE/app.apk" 2>&1 | tee "$EV/install.txt" || true
 adb shell pm list packages 2>/dev/null | grep -i ankilearning | tee -a "$EV/install.txt" || true
+
+note "=== browsers present in this image ==="
+{
+  adb shell pm list packages 2>/dev/null | grep -iE 'chrome|browser' || true
+  echo "--- VIEW intent resolution for an https URL:"
+  adb shell cmd package query-activities --brief -a android.intent.action.VIEW -d "https://example.com" 2>&1 || true
+} > "$EV/browsers.txt" 2>&1
 
 note "=== launch ==="
 adb shell monkey -p com.hieuka001.ankilearning -c android.intent.category.LAUNCHER 1 2>&1 | tail -n 2 || true
@@ -59,11 +88,8 @@ adb shell pidof com.hieuka001.ankilearning >/dev/null 2>&1 \
 note "waiting 25s for the WebView to load the live page"
 sleep 25
 shot 01-login.png
-# The WebView accessibility tree can lag behind the visual render: in
-# run 47660780985 the first dump contained NO web nodes (all texts
-# empty) while a dump ~10s later had the full tree, including the login
-# button at bounds [41,483][279,528] on the 320x640 screen (center
-# y = 505, ~79% of the height). Re-dump until the button shows up.
+# The WebView accessibility tree can lag behind the visual render (run
+# 47660780985: first dump had no web nodes, a later one had the button).
 dumpui 01-window_dump.xml
 for i in 1 2 3 4; do
   if center_of 01-window_dump.xml "Đăng nhập với Google" >/dev/null 2>&1; then
@@ -80,47 +106,63 @@ SIZE=$(adb shell wm size 2>/dev/null | grep -o '[0-9]*x[0-9]*' | head -n 1)
 W=${SIZE%x*}; H=${SIZE#*x}
 note "screen size: $SIZE"
 
-note "=== tap the app's Google login button ==="
-COORDS=$(center_of 01-window_dump.xml "Đăng nhập với Google") || COORDS=""
-if [ -z "$COORDS" ]; then
-  COORDS=$(center_of 01-window_dump.xml "Đăng nhập") || COORDS=""
-fi
+note "=== tap #1 on the app's Google login button ==="
+COORDS=$(find_login_button 01-window_dump.xml)
 if [ -n "$COORDS" ]; then
   note "login button found via uiautomator at: $COORDS"
 else
   COORDS="$((W/2)) $((H*79/100))"
-  note "login button NOT in dump; fallback coords (button measured at ~79% height in run 47660780985): $COORDS"
+  note "login button NOT in dump; fallback coords (button measured at ~79% height): $COORDS"
 fi
 adb shell input tap $COORDS || true
-sleep 10
+sleep 2
+shot 02a-after-tap-2s.png
+sleep 3
+shot 02b-after-tap-5s.png
+sleep 5
 shot 02-after-tap.png
 dumpui 02-window_dump.xml
 adb shell dumpsys activity activities > "$EV/02-dumpsys-activities.txt" 2>&1 || true
 grep -i -A2 top "$EV/02-dumpsys-activities.txt" > "$EV/02-top.txt" || true
 FG2=$(fgpkg)
-note "foreground after tap: $FG2"
+note "foreground after tap #1: $FG2"
+LASTDUMP="02-window_dump.xml"
+
+case "$FG2" in
+  *ankilearning*)
+    note "=== tap #2 (first tap may only have focused the WebView) ==="
+    dumpui 02c-window_dump.xml
+    COORDS_B=$(find_login_button 02c-window_dump.xml)
+    if [ -z "$COORDS_B" ]; then COORDS_B="$COORDS"; fi
+    note "second tap at: $COORDS_B"
+    adb shell input tap $COORDS_B || true
+    sleep 10
+    shot 02d-after-second-tap.png
+    dumpui 02d-window_dump.xml
+    FG2=$(fgpkg)
+    note "foreground after tap #2: $FG2"
+    LASTDUMP="02d-window_dump.xml"
+    ;;
+esac
 
 note "=== browser step (only if a browser came to the front) ==="
 case "$FG2" in
   *ankilearning*)
-    note "STILL INSIDE THE APP after tap - browser did not open; skipping browser step."
+    note "STILL INSIDE THE APP after both taps - browser did not open; skipping browser step."
     ;;
   *)
-    DUMP3="02-window_dump.xml"
+    DUMP3="$LASTDUMP"
     COORDS2=$(center_of "$DUMP3" "without an account") || COORDS2=""
     if [ -n "$COORDS2" ]; then
       note "Chrome first-run screen detected; tapping 'Use Chrome without an account' at $COORDS2"
       adb shell input tap $COORDS2 || true
       sleep 6
-      shot 02b-after-fre.png
-      dumpui 02b-window_dump.xml
-      DUMP3="02b-window_dump.xml"
+      shot 02e-after-fre.png
+      dumpui 02e-window_dump.xml
+      DUMP3="02e-window_dump.xml"
       note "foreground after first-run dismissal: $(fgpkg)"
     fi
-    COORDS3=$(center_of "$DUMP3" "Đăng nhập với Google") || COORDS3=""
-    if [ -z "$COORDS3" ]; then
-      COORDS3=$(center_of "$DUMP3" "Đăng nhập") || COORDS3=""
-    fi
+    COORDS3=$(find_login_button "$DUMP3")
     if [ -n "$COORDS3" ]; then
       note "desktop-auth page button found at $COORDS3; tapping it"
       adb shell input tap $COORDS3 || true
@@ -135,6 +177,13 @@ shot 03-google.png
 dumpui 03-window_dump.xml
 adb shell dumpsys activity activities > "$EV/03-dumpsys-activities.txt" 2>&1 || true
 note "foreground at end: $(fgpkg)"
+
+note "=== control test: fire the desktop-auth VIEW intent directly via adb ==="
+adb shell am start -a android.intent.action.VIEW -d "https://learning-with-trunghieu.vercel.app/desktop-auth" 2>&1 | tee -a "$SUM" || true
+sleep 8
+shot 04-control.png
+dumpui 04-window_dump.xml
+note "foreground after control intent: $(fgpkg)"
 
 note "=== logcat ==="
 adb logcat -d 2>/dev/null | grep -iE 'ankilearning|tauri|chromium|webview|opener' | head -n 3000 > "$EV/logcat.txt" || true
