@@ -59,7 +59,21 @@ adb shell pidof com.hieuka001.ankilearning >/dev/null 2>&1 \
 note "waiting 25s for the WebView to load the live page"
 sleep 25
 shot 01-login.png
+# The WebView accessibility tree can lag behind the visual render: in
+# run 47660780985 the first dump contained NO web nodes (all texts
+# empty) while a dump ~10s later had the full tree, including the login
+# button at bounds [41,483][279,528] on the 320x640 screen (center
+# y = 505, ~79% of the height). Re-dump until the button shows up.
 dumpui 01-window_dump.xml
+for i in 1 2 3 4; do
+  if center_of 01-window_dump.xml "Đăng nhập với Google" >/dev/null 2>&1; then
+    note "login button present in dump attempt $i"
+    break
+  fi
+  note "login button not in dump attempt $i; waiting 5s and re-dumping"
+  sleep 5
+  dumpui 01-window_dump.xml
+done
 note "foreground after launch: $(fgpkg)"
 
 SIZE=$(adb shell wm size 2>/dev/null | grep -o '[0-9]*x[0-9]*' | head -n 1)
@@ -74,8 +88,8 @@ fi
 if [ -n "$COORDS" ]; then
   note "login button found via uiautomator at: $COORDS"
 else
-  COORDS="$((W/2)) $((H*60/100))"
-  note "login button NOT in dump; fallback coords: $COORDS"
+  COORDS="$((W/2)) $((H*79/100))"
+  note "login button NOT in dump; fallback coords (button measured at ~79% height in run 47660780985): $COORDS"
 fi
 adb shell input tap $COORDS || true
 sleep 10
