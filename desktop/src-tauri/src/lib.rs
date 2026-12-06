@@ -329,6 +329,29 @@ fn handle_deep_link(app: &tauri::AppHandle, raw_url: &str) {
     handle_desktop_auth_deep_link(app, raw_url);
 }
 
+/// Open the sign-in page in the system browser from a BACKGROUND thread.
+///
+/// Every sign-in trigger (the IPC command, the navigation interception,
+/// the `ankilearning://desktop-auth` deep link) funnels through here —
+/// and before 1.0.6 every one of them called the opener plugin directly
+/// on whatever thread delivered the trigger. On Android that deadlocked:
+/// `start_google_signin` was a SYNC Tauri command, and sync commands run
+/// on the Android main thread; the opener's `open_url` goes through JNI /
+/// `startActivity`, work that itself needs the main thread's looper, so
+/// the command blocked the very thread that had to complete it. The
+/// result (proven on the emulator rig, evidence4, 2026-12-06): the tap
+/// produced no browser intent at all, the app's main thread stayed wedged
+/// for 30+ seconds, and a second tap raised an "Input dispatching timed
+/// out" ANR. Spawning a short-lived thread for the open keeps every
+/// trigger path off the main thread; the open is fire-and-forget, exactly
+/// like the pre-1.0.6 call sites behaved (`let _ =` / `.map_err` only).
+fn open_signin_page_in_browser(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let _ = handle.opener().open_url(DESKTOP_AUTH_PAGE, None::<&str>);
+    });
+}
+
 /// Tauri command the web app calls (through the always-present
 /// `__TAURI_INTERNALS__.invoke` bridge) to start the Google sign-in.
 ///
@@ -341,11 +364,20 @@ fn handle_deep_link(app: &tauri::AppHandle, raw_url: &str) {
 /// does not depend on any navigation behaviour: the web app calls this
 /// command and the shell opens the sign-in page in the system browser,
 /// exactly like the navigation handler does.
+///
+/// ASYNC since 1.0.6 (see `open_signin_page_in_browser`): as a sync
+/// command this ran on the Android main thread and deadlocked against
+/// the opener's JNI work. As an async command it runs on Tauri's async
+/// runtime, and the actual open is pushed once more onto the blocking
+/// pool so neither the main thread nor a runtime worker waits on JNI.
 #[tauri::command]
-fn start_google_signin(app: tauri::AppHandle) -> Result<(), String> {
-    app.opener()
-        .open_url(DESKTOP_AUTH_PAGE, None::<&str>)
-        .map_err(|e| e.to_string())
+async fn start_google_signin(app: tauri::AppHandle) -> Result<(), String> {
+    let open_result = tauri::async_runtime::spawn_blocking(move || {
+        app.opener().open_url(DESKTOP_AUTH_PAGE, None::<&str>)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    open_result.map_err(|e| e.to_string())
 }
 
 /// Handle a possible `ankilearning://desktop-auth` deep link: the web app
@@ -360,7 +392,7 @@ fn handle_desktop_auth_deep_link(app: &tauri::AppHandle, raw_url: &str) {
         .to_ascii_lowercase()
         .starts_with("ankilearning://desktop-auth")
     {
-        let _ = app.opener().open_url(DESKTOP_AUTH_PAGE, None::<&str>);
+        open_signin_page_in_browser(app);
     }
 }
 
@@ -369,12 +401,29 @@ fn handle_desktop_auth_deep_link(app: &tauri::AppHandle, raw_url: &str) {
 /// real sign-in page in the system browser instead. Every other navigation
 /// proceeds untouched. The opener plugin has the same Rust API on iOS
 /// (`open_url(url, None::<&str>)` opens the default browser there).
+///
+/// Two triggers are intercepted:
+/// - the HTTPS `/__desktop_auth` path (the original 1.0.2 mechanism), and
+/// - the `ankilearning://desktop-auth` scheme (added in 1.0.6 as the web
+///   side's fallback when the IPC invoke times out). Intercepting the
+///   scheme HERE, inside the navigation handler, makes that fallback
+///   deterministic: the navigation is cancelled before the WebView can
+///   turn it into an error page or an intent round-trip, and the browser
+///   open goes through the same background-thread helper as every other
+///   trigger. The deep-link delivery of the same scheme stays registered
+///   as yet another path in case a navigation ever slips past.
 fn navigation_handler(app_handle: tauri::AppHandle) -> impl Fn(&tauri::Url) -> bool {
     move |url| {
         if url.as_str().starts_with(DESKTOP_AUTH_TRIGGER) {
-            let _ = app_handle
-                .opener()
-                .open_url(DESKTOP_AUTH_PAGE, None::<&str>);
+            open_signin_page_in_browser(&app_handle);
+            return false;
+        }
+        if url
+            .as_str()
+            .to_ascii_lowercase()
+            .starts_with("ankilearning://desktop-auth")
+        {
+            open_signin_page_in_browser(&app_handle);
             return false;
         }
         true

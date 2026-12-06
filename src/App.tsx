@@ -391,15 +391,26 @@ export default function App() {
       // Desktop shell: sign-in must happen in the user's system browser.
       // The popup's child window cannot hand its result back to the shell
       // window, and the redirect round trip loses it too — both dead-end
-      // here. Primary trigger (shell 1.0.5+): ask the shell directly over
-      // the Tauri IPC bridge to open /desktop-auth in the system browser.
-      // The older trigger — navigating to a magic path the shell
-      // intercepts — is kept as the fallback: it is proven on desktop and
-      // iOS, but on Android the embedded WebView can swallow the
-      // navigation before the shell's handler ever sees it, which left
-      // the login button visibly dead. The user signs in in the browser,
-      // and the resulting Google ID token deep-links back into this
-      // window (consumed by the `#glink=` effect above).
+      // here. Three triggers, in order:
+      //   1. Primary (shell 1.0.5+): ask the shell over the Tauri IPC
+      //      bridge to open /desktop-auth in the system browser. The call
+      //      is raced against a 3-second timeout — shell 1.0.5's command
+      //      deadlocked on the Android main thread, so its promise
+      //      neither resolved nor rejected and an unbounded await hung
+      //      this handler forever (emulator evidence, 2026-12-06: tap →
+      //      nothing on screen, then an "Input dispatching timed out"
+      //      ANR). Shell 1.0.6 made the command async; the timeout stays
+      //      so a wedged shell can never trap the button again.
+      //   2. The `ankilearning://desktop-auth` scheme. Unlike the HTTPS
+      //      trigger below, a custom scheme cannot be served by the
+      //      service worker or the SPA fallback; shell 1.0.6+ intercepts
+      //      it in its navigation handler (older shells route it as a
+      //      deep link) and opens the sign-in page in the system browser.
+      //   3. The `/__desktop_auth` HTTPS navigation the shell intercepts
+      //      — the original trigger, kept as the last resort for shells
+      //      too old to have the IPC command. The user signs in in the
+      //      browser, and the resulting Google ID token deep-links back
+      //      into this window (consumed by the `#glink=` effect above).
       const internals = (
         window as unknown as {
           __TAURI_INTERNALS__?: { invoke?: (cmd: string) => Promise<unknown> };
@@ -407,12 +418,32 @@ export default function App() {
       ).__TAURI_INTERNALS__;
       if (internals?.invoke) {
         try {
-          await internals.invoke('start_google_signin');
+          await Promise.race([
+            internals.invoke('start_google_signin'),
+            new Promise<never>((_resolve, reject) => {
+              setTimeout(
+                () => reject(new Error('start_google_signin timed out')),
+                3000,
+              );
+            }),
+          ]);
           return;
         } catch {
-          // Shell without the command (pre-1.0.5) or a bridge hiccup —
-          // fall through to the navigation trigger below.
+          // Shell without the command (pre-1.0.5), a bridge hiccup, or
+          // the timeout above — fall through to the scheme trigger.
         }
+        window.location.assign('ankilearning://desktop-auth');
+        // If the scheme was ignored as well, this page is still in front
+        // a moment later and the HTTPS trigger gets its turn. When the
+        // scheme works, the system browser covers the app first and the
+        // page is hidden before the timer fires, so the sign-in page is
+        // never opened twice.
+        setTimeout(() => {
+          if (document.visibilityState === 'visible') {
+            window.location.assign('/__desktop_auth');
+          }
+        }, 1500);
+        return;
       }
       window.location.assign('/__desktop_auth');
       return;
