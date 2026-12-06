@@ -152,23 +152,44 @@ case "$FG2" in
     ;;
   *)
     DUMP3="$LASTDUMP"
-    COORDS2=$(center_of "$DUMP3" "without an account") || COORDS2=""
-    if [ -n "$COORDS2" ]; then
-      note "Chrome first-run screen detected; tapping 'Use Chrome without an account' at $COORDS2"
-      adb shell input tap $COORDS2 || true
-      sleep 6
-      shot 02e-after-fre.png
-      dumpui 02e-window_dump.xml
-      DUMP3="02e-window_dump.xml"
-      note "foreground after first-run dismissal: $(fgpkg)"
-    fi
-    COORDS3=$(find_login_button "$DUMP3")
+    # Chrome stacks first-run promos on a fresh profile (welcome screen,
+    # then a notifications promo, ...). Dismiss them one by one: each
+    # round re-dumps and taps whichever known dismiss control is present.
+    for round in 1 2 3 4; do
+      CDISMISS=$(center_of "$DUMP3" "without an account") || CDISMISS=""
+      if [ -z "$CDISMISS" ]; then
+        CDISMISS=$(center_of "$DUMP3" "No thanks") || CDISMISS=""
+      fi
+      if [ -z "$CDISMISS" ]; then
+        note "no Chrome promo dismiss control in $DUMP3 (round $round); assuming the real page is showing"
+        break
+      fi
+      note "Chrome promo detected (round $round); tapping dismiss control at $CDISMISS"
+      adb shell input tap $CDISMISS || true
+      sleep 5
+      shot "02e-after-promo-$round.png"
+      dumpui "02e-promo-$round-window_dump.xml"
+      DUMP3="02e-promo-$round-window_dump.xml"
+      note "foreground after promo dismissal round $round: $(fgpkg)"
+    done
+    COORDS3=""
+    for wait_i in 1 2 3 4 5 6; do
+      COORDS3=$(find_login_button "$DUMP3")
+      if [ -n "$COORDS3" ]; then
+        note "desktop-auth page button found in $DUMP3 at $COORDS3"
+        break
+      fi
+      note "desktop-auth button not in $DUMP3 yet (attempt $wait_i); waiting 5s for the page and re-dumping"
+      sleep 5
+      dumpui "02f-browser-$wait_i-window_dump.xml"
+      DUMP3="02f-browser-$wait_i-window_dump.xml"
+    done
     if [ -n "$COORDS3" ]; then
-      note "desktop-auth page button found at $COORDS3; tapping it"
+      note "tapping the desktop-auth page button at $COORDS3"
       adb shell input tap $COORDS3 || true
       sleep 10
     else
-      note "no login button node found in browser dump $DUMP3 (browser may already be on Google, or page did not load)"
+      note "no login button node found after waiting (browser may already be on Google, or page did not load)"
       sleep 2
     fi
     ;;
