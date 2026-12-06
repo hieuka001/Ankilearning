@@ -1,0 +1,183 @@
+name: Android Login Test (one-off)
+
+# ONE-OFF verification (2026-12-06): does the outbound leg of the 1.0.5
+# Android shell's Google sign-in actually work? In 1.0.4 tapping
+# "Đăng nhập với Google" inside the app did nothing visible (the
+# /__desktop_auth navigation trigger was swallowed by the Android
+# WebView). 1.0.5 made the web call the Tauri IPC command
+# `start_google_signin` first so the SHELL opens /desktop-auth in the
+# system browser — but that fix was never exercised on a real device or
+# emulator. This workflow installs the released 1.0.5 APK (arm64-only)
+# on an x86_64 emulator (Google APIs images carry the ARM translation
+# layer), taps the login button, and captures screenshots / UI dumps /
+# logcat as evidence of how far the flow gets. It NEVER enters any
+# Google credentials — the test stops at Google's sign-in screen.
+# This file is deleted again once the evidence is collected.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  login-test:
+    name: Emulator login test (APK 1.0.5, outbound leg)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download APK 1.0.5 from its GitHub Release
+        run: |
+          set -euo pipefail
+          curl -sL -o app.apk \
+            "https://github.com/hieuka001/Ankilearning/releases/download/android-v1.0.5/AnkiLearning-Android.apk"
+          ls -la app.apk
+          # The exact bytes verified when 1.0.5 was delivered.
+          echo "ecb2a660934f0597081a0e2e96936db3a5a5ce08cef370929c00708242265a0e  app.apk" | sha256sum -c -
+
+      - name: Enable KVM for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install, launch and tap through the login flow
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          ram-size: 4096M
+          disk-size: 8192M
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            set -x
+            EV="$GITHUB_WORKSPACE/evidence"
+            mkdir -p "$EV"
+            SUM="$EV/summary.txt"
+            note() { echo "$@" | tee -a "$SUM"; }
+            shot() { adb exec-out screencap -p > "$EV/$1" 2>/dev/null || true; }
+            dumpui() {
+              local out="$1" i
+              for i in 1 2 3; do
+                if adb shell uiautomator dump "/sdcard/$out" >/dev/null 2>&1 \
+                   && adb pull "/sdcard/$out" "$EV/$out" >/dev/null 2>&1; then
+                  break
+                fi
+                sleep 2
+              done
+              true
+            }
+            center_of() {
+              # $1 = dump file inside $EV, $2 = text needle.
+              # Prints "x y" of the first node whose text/content-desc
+              # contains the needle; returns 1 when there is no match.
+              local line b
+              line=$(sed 's/<node/\n<node/g' "$EV/$1" 2>/dev/null | grep -F "$2" | head -n 1 || true)
+              [ -z "$line" ] && return 1
+              b=$(printf '%s' "$line" | grep -o 'bounds="\[[0-9,]*\]\[[0-9,]*\]"' | head -n 1 || true)
+              [ -z "$b" ] && return 1
+              printf '%s' "$b" \
+                | sed -E 's/.*\[([0-9]+),([0-9]+)\]\[([0-9]+),([0-9]+)\].*/\1 \2 \3 \4/' \
+                | awk '{printf "%d %d", ($1+$3)/2, ($2+$4)/2}'
+            }
+            fgpkg() {
+              adb shell dumpsys activity activities 2>/dev/null \
+                | grep -E 'topResumedActivity|mResumedActivity' | head -n 1 || true
+            }
+
+            note "=== install ==="
+            adb install -r "$GITHUB_WORKSPACE/app.apk" 2>&1 | tee "$EV/install.txt" || true
+            adb shell pm list packages 2>/dev/null | grep -i ankilearning | tee -a "$EV/install.txt" || true
+
+            note "=== launch ==="
+            adb shell monkey -p com.hieuka001.ankilearning -c android.intent.category.LAUNCHER 1 2>&1 | tail -n 2 || true
+            sleep 5
+            adb shell pidof com.hieuka001.ankilearning >/dev/null 2>&1 \
+              || adb shell am start -n com.hieuka001.ankilearning/.MainActivity || true
+            note "waiting 25s for the WebView to load the live page"
+            sleep 25
+            shot 01-login.png
+            dumpui 01-window_dump.xml
+            note "foreground after launch: $(fgpkg)"
+
+            SIZE=$(adb shell wm size 2>/dev/null | grep -o '[0-9]*x[0-9]*' | head -n 1)
+            W=${SIZE%x*}; H=${SIZE#*x}
+            note "screen size: $SIZE"
+
+            note "=== tap the app's Google login button ==="
+            COORDS=$(center_of 01-window_dump.xml "Đăng nhập với Google") || COORDS=""
+            if [ -z "$COORDS" ]; then
+              COORDS=$(center_of 01-window_dump.xml "Đăng nhập") || COORDS=""
+            fi
+            if [ -n "$COORDS" ]; then
+              note "login button found via uiautomator at: $COORDS"
+            else
+              COORDS="$((W/2)) $((H*60/100))"
+              note "login button NOT in dump; fallback coords: $COORDS"
+            fi
+            adb shell input tap $COORDS || true
+            sleep 10
+            shot 02-after-tap.png
+            dumpui 02-window_dump.xml
+            adb shell dumpsys activity activities > "$EV/02-dumpsys-activities.txt" 2>&1 || true
+            grep -i -A2 top "$EV/02-dumpsys-activities.txt" > "$EV/02-top.txt" || true
+            FG2=$(fgpkg)
+            note "foreground after tap: $FG2"
+
+            note "=== browser step (only if a browser came to the front) ==="
+            case "$FG2" in
+              *ankilearning*)
+                note "STILL INSIDE THE APP after tap - browser did not open; skipping browser step."
+                ;;
+              *)
+                DUMP3="02-window_dump.xml"
+                COORDS2=$(center_of "$DUMP3" "without an account") || COORDS2=""
+                if [ -n "$COORDS2" ]; then
+                  note "Chrome first-run screen detected; tapping 'Use Chrome without an account' at $COORDS2"
+                  adb shell input tap $COORDS2 || true
+                  sleep 6
+                  shot 02b-after-fre.png
+                  dumpui 02b-window_dump.xml
+                  DUMP3="02b-window_dump.xml"
+                  note "foreground after first-run dismissal: $(fgpkg)"
+                fi
+                COORDS3=$(center_of "$DUMP3" "Đăng nhập với Google") || COORDS3=""
+                if [ -z "$COORDS3" ]; then
+                  COORDS3=$(center_of "$DUMP3" "Đăng nhập") || COORDS3=""
+                fi
+                if [ -n "$COORDS3" ]; then
+                  note "desktop-auth page button found at $COORDS3; tapping it"
+                  adb shell input tap $COORDS3 || true
+                  sleep 10
+                else
+                  note "no login button node found in browser dump $DUMP3 (browser may already be on Google, or page did not load)"
+                  sleep 2
+                fi
+                ;;
+            esac
+            shot 03-google.png
+            dumpui 03-window_dump.xml
+            adb shell dumpsys activity activities > "$EV/03-dumpsys-activities.txt" 2>&1 || true
+            note "foreground at end: $(fgpkg)"
+
+            note "=== logcat ==="
+            adb logcat -d 2>/dev/null | grep -iE 'ankilearning|tauri|chromium|webview|opener' | head -n 3000 > "$EV/logcat.txt" || true
+            adb logcat -d > "$EV/logcat-full.txt" 2>/dev/null || true
+            note "=== done ==="
+            exit 0
+
+      - name: Upload login test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: login-test-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 14
