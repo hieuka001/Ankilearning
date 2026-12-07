@@ -6,17 +6,19 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Textarea } from '@/components/ui/textarea';
-import { 
-  ArrowLeft, 
-  Save, 
-  Plus, 
-  Trash2, 
+import {
+  ArrowLeft,
+  Save,
+  Plus,
+  Trash2,
   Sparkles,
   Loader2,
   Link as LinkIcon,
   Image as ImageIcon,
   Globe,
-  FileText
+  FileText,
+  Upload,
+  X
 } from 'lucide-react';
 import { useNavigate, Link } from 'react-router-dom';
 import { toast } from 'sonner';
@@ -35,6 +37,7 @@ import { validateClozeText } from '../review/cloze';
 import { useSettings } from '../contexts/SettingsContext';
 import { createInitialCardSchedule } from '../lib/spacedRepetition';
 import { CATEGORY_PRESETS, getCategoryArt } from '../lib/categoryArt';
+import { compressCoverImage, COVER_COMPRESS_ERRORS } from '../lib/coverImage';
 import { extractTextFromDocument } from '../lib/documentText';
 
 // pdfjs/mammoth được nạp lười bên trong lib trích xuất tài liệu
@@ -64,6 +67,9 @@ export default function CreateDeck({ user, profile }: CreateDeckProps) {
   const [isPublic, setIsPublic] = useState(false);
   const [color, setColor] = useState('#059669');
   const [tags, setTags] = useState('');
+  const [coverImage, setCoverImage] = useState<string | null>(null);
+  const [isCompressingCover, setIsCompressingCover] = useState(false);
+  const coverInputRef = useRef<HTMLInputElement>(null);
   const pdfInputRef = useRef<HTMLInputElement>(null);
 
   // Nháp đang soạn (tên/mô tả/danh sách thẻ...): tự lưu vào localStorage để
@@ -247,6 +253,25 @@ export default function CreateDeck({ user, profile }: CreateDeckProps) {
     }
   };
 
+  /** Ảnh bìa tự tải lên: nén client-side (≤150KB) rồi lưu cùng bộ thẻ. */
+  const handleCoverFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setIsCompressingCover(true);
+    try {
+      const result = await compressCoverImage(file);
+      if (result.ok && result.dataUrl) {
+        setCoverImage(result.dataUrl);
+        toast.success('Đã tải ảnh bìa lên.');
+      } else {
+        toast.error(COVER_COMPRESS_ERRORS[result.reason ?? 'unsupported']);
+      }
+    } finally {
+      setIsCompressingCover(false);
+    }
+  };
+
   const handleDocumentUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -328,6 +353,8 @@ export default function CreateDeck({ user, profile }: CreateDeckProps) {
         createdAt: new Date().toISOString(),
         isPublic,
         color,
+        // Firestore không nhận undefined — chỉ ghi khi có ảnh tự tải lên.
+        ...(coverImage ? { coverImage } : {}),
         tags: tags.split(',').map(tag => tag.trim()).filter(tag => tag !== '')
       });
 
@@ -437,16 +464,47 @@ export default function CreateDeck({ user, profile }: CreateDeckProps) {
               </div>
               <div className="relative overflow-hidden rounded-2xl border border-zinc-200 dark:border-white/10">
                 <img
-                  src={getCategoryArt(category)}
-                  alt="Xem trước ảnh bìa theo danh mục"
+                  src={coverImage || getCategoryArt(category)}
+                  alt="Xem trước ảnh bìa"
                   loading="lazy"
                   decoding="async"
                   className="h-32 w-full object-cover"
                 />
                 <span className="absolute bottom-3 left-4 rounded-lg bg-black/45 px-3 py-1 text-[10px] font-bold uppercase tracking-widest text-white backdrop-blur-sm">
-                  Ảnh bìa: {category || 'Chung'}
+                  Ảnh bìa: {coverImage ? 'Tùy chỉnh' : (category || 'Chung')}
                 </span>
               </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => coverInputRef.current?.click()}
+                  disabled={isCompressingCover}
+                  className="h-11 rounded-xl gap-2 font-bold"
+                >
+                  {isCompressingCover ? <Loader2 className="animate-spin w-4 h-4" /> : <Upload className="w-4 h-4" />}
+                  {coverImage ? 'Đổi ảnh bìa' : 'Tải ảnh bìa lên'}
+                </Button>
+                {coverImage && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={() => setCoverImage(null)}
+                    className="h-11 rounded-xl gap-2 font-bold text-rose-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-900/20"
+                  >
+                    <X className="w-4 h-4" />
+                    Xóa ảnh, dùng ảnh danh mục
+                  </Button>
+                )}
+                <span className="text-[11px] text-zinc-400">Ảnh được nén còn tối đa ~150KB và lưu cùng bộ thẻ.</span>
+              </div>
+              <input
+                type="file"
+                ref={coverInputRef}
+                className="hidden"
+                accept="image/*"
+                onChange={handleCoverFileChange}
+              />
             </div>
             <div className="space-y-3">
               <label className="text-[10px] font-extrabold text-zinc-400 uppercase tracking-[0.2em]">Mô tả</label>

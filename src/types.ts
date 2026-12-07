@@ -110,6 +110,11 @@ export interface Deck {
   aiMindmap?: string;
   color?: string;
   tags?: string[];
+  /**
+   * Ảnh bìa tự tải lên (data URL JPEG đã nén, ≤150KB — xem src/lib/coverImage.ts).
+   * Thiếu hoặc không hợp lệ thì dùng ảnh bìa theo danh mục.
+   */
+  coverImage?: string;
 }
 
 export interface Flashcard {

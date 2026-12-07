@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import DOMPurify from 'dompurify';
 import { AnimatePresence, motion } from 'motion/react';
 import { Archive, Ban, RotateCcw, Volume2, X } from 'lucide-react';
@@ -356,9 +356,20 @@ export const ReviewCard = memo(function ReviewCard({
   busy,
 }: ReviewCardProps) {
   const [zoomImage, setZoomImage] = useState<string | null>(null);
+  // Mặt sau chỉ sanitize khi lật lần đầu: sanitize cả 2 mặt ngay từ đầu
+  // (DOMPurify + DOMParser + querySelectorAll ×2) khiến thẻ dài/nhiều ảnh
+  // trả giá gấp đôi ngay khi thẻ xuất hiện. Sau lần lật đầu, kết quả được
+  // giữ lại nên lật qua lại không tính lại (F4).
+  const [hasFlipped, setHasFlipped] = useState(false);
+  useEffect(() => {
+    if (isFlipped) setHasFlipped(true);
+  }, [isFlipped]);
   const schedule = useMemo(() => normalizeCardSchedule(card), [card]);
   const frontHtml = useMemo(() => sanitizeReviewHtml(contentForSide(card, false)), [card]);
-  const backHtml = useMemo(() => sanitizeReviewHtml(contentForSide(card, true)), [card]);
+  const backHtml = useMemo(
+    () => (hasFlipped ? sanitizeReviewHtml(contentForSide(card, true)) : ''),
+    [card, hasFlipped],
+  );
   const imageUrl = isFlipped ? card.backImageUrl : card.imageUrl;
   const contentLabel = isFlipped ? 'Đáp án' : 'Câu hỏi';
   const typeChip = cardTypeChipLabel(card);
@@ -442,7 +453,8 @@ export const ReviewCard = memo(function ReviewCard({
             {(['front', 'back'] as const).map((side) => {
               const sideFlipped = side === 'back';
               const visible = isFlipped === sideFlipped;
-              const audioSources = audioForSide(card, sideFlipped);
+              // Mặt sau chưa lật thì không mount audio/ảnh của nó (F4).
+              const audioSources = sideFlipped && !hasFlipped ? [] : audioForSide(card, sideFlipped);
               return (
                 <div
                   key={side}
@@ -498,7 +510,7 @@ export const ReviewCard = memo(function ReviewCard({
                     className="review-card-scroll review-card-html flex-1 overflow-y-auto overflow-x-hidden px-5 py-5 text-center chinese-review"
                     onClick={handleHtmlClick}
                   >
-                    <ReviewImage src={sideFlipped ? card.backImageUrl : card.imageUrl} alt={contentLabel} onZoom={setZoomImage} tabIndex={visible ? 0 : -1} />
+                    <ReviewImage src={sideFlipped ? (hasFlipped ? card.backImageUrl : undefined) : card.imageUrl} alt={contentLabel} onZoom={setZoomImage} tabIndex={visible ? 0 : -1} />
                     <div
                       className="mt-4 text-lg font-semibold leading-8"
                       dangerouslySetInnerHTML={{ __html: sideFlipped ? backHtml : frontHtml }}

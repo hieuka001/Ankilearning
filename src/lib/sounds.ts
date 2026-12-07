@@ -1,13 +1,36 @@
 type SoundType = 'flip' | 'correct' | 'wrong' | 'success';
 
+/**
+ * Một AudioContext duy nhất cho mọi tiếng lật/chấm: trước đây mỗi lần phát
+ * tạo 1 context mới rồi đóng sau 520ms — chấm/lật nhanh dồn dập tạo-đóng
+ * liên tục (trình duyệt giới hạn số AudioContext) (F14). Context được tạo
+ * lười và tái dùng, không đóng nữa.
+ */
+let sharedAudioContext: AudioContext | null = null;
+
 const getAudioContext = () => {
-  const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-  return new AudioContextClass() as AudioContext;
+  if (!sharedAudioContext) {
+    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+    sharedAudioContext = new AudioContextClass() as AudioContext;
+  }
+  if (sharedAudioContext.state === 'suspended') {
+    sharedAudioContext.resume().catch(() => undefined);
+  }
+  return sharedAudioContext;
 };
+
+/** Cache kết quả đọc settings: trước đây mỗi tiếng đều JSON.parse lại localStorage. */
+let cachedSettingsRaw: string | null = null;
+let cachedSettings: { soundEffects?: boolean; volume?: number } = {};
 
 const readSettings = () => {
   try {
-    return JSON.parse(localStorage.getItem('anki_settings') || '{}');
+    const raw = localStorage.getItem('anki_settings') || '{}';
+    if (raw !== cachedSettingsRaw) {
+      cachedSettingsRaw = raw;
+      cachedSettings = JSON.parse(raw);
+    }
+    return cachedSettings;
   } catch {
     return {};
   }
@@ -102,10 +125,6 @@ export const playSound = (type: SoundType, volume = 0.5) => {
       tone(context, filter, 493.88, now + 0.055, 0.18, finalVolume * 0.035);
       tone(context, filter, 659.25, now + 0.11, 0.22, finalVolume * 0.04);
     }
-
-    window.setTimeout(() => {
-      context.close().catch(() => undefined);
-    }, 520);
   } catch (error) {
     if (error instanceof Error && error.name !== 'NotAllowedError') {
       console.warn('Sound play failed:', error.message);

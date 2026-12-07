@@ -119,6 +119,14 @@ class LearningCardDB extends Dexie {
         if (record.attempts === undefined) record.attempts = 0;
       });
     });
+    // v4: compound index [userId+status] cho outbox review — trước đây mỗi
+    // lần chấm đều tải toàn bộ record pending của mọi user trên máy chỉ để
+    // đếm số pending của user hiện tại (F9). Chỉ thêm index, không đổi dữ liệu.
+    this.version(4).stores({
+      cards: '&cacheKey,userId,deckId,cardId,state,dueDate,nextReview,cachedAt',
+      reviewResults: '&id,userId,deckId,cardId,status,createdAt,[userId+status]',
+      gamificationEvents: '&id,userId,kind,status,createdAt',
+    });
   }
 }
 
@@ -163,16 +171,20 @@ export async function saveReviewResult(record: ReviewQueueRecord) {
 }
 
 export async function getPendingReviewResults(userId?: string) {
-  const records = await localDB.reviewResults.where('status').equals('pending').sortBy('createdAt');
-  return userId ? records.filter((record) => record.userId === userId) : records;
+  if (!userId) {
+    return localDB.reviewResults.where('status').equals('pending').sortBy('createdAt');
+  }
+  return localDB.reviewResults
+    .where('[userId+status]')
+    .equals([userId, 'pending'])
+    .sortBy('createdAt');
 }
 
 export async function countPendingReviewResults(userId?: string) {
   if (!userId) {
     return localDB.reviewResults.where('status').equals('pending').count();
   }
-  const records = await localDB.reviewResults.where('status').equals('pending').toArray();
-  return records.filter((record) => record.userId === userId).length;
+  return localDB.reviewResults.where('[userId+status]').equals([userId, 'pending']).count();
 }
 
 /** Records that exhausted their retries and will no longer be flushed. Surfaced for UI reporting. */

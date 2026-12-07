@@ -33,6 +33,7 @@ import {
 } from '../lib/spacedRepetition';
 import { playSound } from '../lib/sounds';
 import { resolveDeckSchedulerConfig } from '../lib/deckOptions';
+import { invalidateDeckCardsCache } from '../lib/deckAnalytics';
 import { useSettings } from '../contexts/SettingsContext';
 import { toast } from 'sonner';
 import { ReviewCard } from '../review/ReviewCard';
@@ -137,6 +138,22 @@ const formatSessionDuration = (totalSeconds: number): string => {
  * times today counts once — the queue builder only needs an estimate of how
  * much of today's review budget this deck has already consumed.
  */
+const MARKDOWN_IMAGE_PATTERN = /!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+const HTML_IMAGE_SRC_PATTERN = /<img[^>]+src=["']([^"']+)["']/gi;
+
+/** Ảnh nhúng trong nội dung thẻ (markdown `![](...)` hoặc thẻ `<img>`) — để prefetch cùng ảnh field. */
+function extractEmbeddedImageUrls(content?: string): string[] {
+  if (!content) return [];
+  const urls: string[] = [];
+  for (const match of content.matchAll(MARKDOWN_IMAGE_PATTERN)) {
+    if (match[1]) urls.push(match[1]);
+  }
+  for (const match of content.matchAll(HTML_IMAGE_SRC_PATTERN)) {
+    if (match[1]) urls.push(match[1]);
+  }
+  return urls;
+}
+
 const countReviewedToday = (cards: Flashcard[], now: Date) => {
   const todayKey = getStudyDayKey(now);
   return cards.reduce((count, card) => {
@@ -229,7 +246,8 @@ export default function Study({ user, profile }: StudyProps) {
   const ratingCountsRef = useRef<Record<SchedulerRating, number>>({ ...EMPTY_RATING_COUNTS });
   const reviewAllRef = useRef(false);
   const prefetchedImages = useRef<Set<string>>(new Set());
-  const ratingLockRef = useRef(false);
+  const prefetchedAudio = useRef<Set<string>>(new Set());
+  const [isRating, setIsRating] = useState(false);
 
   // Latest scheduler settings, read by the loader through a ref so a fresh
   // profile snapshot (new object identity, same content) does NOT refetch
@@ -259,6 +277,16 @@ export default function Study({ user, profile }: StudyProps) {
   const loading = loadState === 'loading';
   const currentCard = cards[currentIndex];
   const globalSchedulerConfig = cloudScheduler || profile?.settings?.scheduler || settings.scheduler;
+  // Profile snapshot từ Firestore tạo object mới mỗi lần flush gamification
+  // ghi user doc, dù nội dung config không đổi — ổn định identity theo
+  // nội dung để previewRatings/reviewCard không tính lại 4× FSRS giữa
+  // buổi học chỉ vì profile đổi (F10).
+  const globalSchedulerConfigKey = JSON.stringify(globalSchedulerConfig ?? null);
+  const stableGlobalSchedulerConfig = useMemo(
+    () => globalSchedulerConfig,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [globalSchedulerConfigKey],
+  );
   // Effective config for preview/rating: resolved against the deck that owns
   // the current card (đợt 3A). In a single-deck session that is simply the
   // deck's effective config; in a merged (?decks=) session it switches per
@@ -267,14 +295,20 @@ export default function Study({ user, profile }: StudyProps) {
   // config, so behavior is unchanged for decks that never set options.
   const currentCardDeck = currentCard ? sessionDecksById.get(currentCard.deckId) : undefined;
   const schedulerConfig = useMemo(
-    () => resolveDeckSchedulerConfig(globalSchedulerConfig, currentCardDeck),
-    [globalSchedulerConfig, currentCardDeck],
+    () => resolveDeckSchedulerConfig(stableGlobalSchedulerConfig, currentCardDeck),
+    [stableGlobalSchedulerConfig, currentCardDeck],
   );
   const dailyGoal = Math.max(profile?.settings?.dailyGoal || 20, 1);
   const { previewRatings, reviewCard } = useScheduler(schedulerConfig);
+  // Nhãn delay của preview chỉ đổi theo phút — làm tròn `now` xuống phút để
+  // tick không tính lại 4× FSRS mỗi 15 giây (F3).
+  const previewNow = useMemo(
+    () => new Date(Math.floor(now.getTime() / 60000) * 60000),
+    [now],
+  );
   const ratingPreviews = useMemo(
-    () => currentCard ? previewRatings(currentCard, now) : [],
-    [currentCard, now, previewRatings],
+    () => currentCard ? previewRatings(currentCard, previewNow) : [],
+    [currentCard, previewNow, previewRatings],
   );
 
   const beginSession = useCallback((queue: Flashcard[]) => {
@@ -311,9 +345,15 @@ export default function Study({ user, profile }: StudyProps) {
 
   useEffect(() => {
     if (!isFlipped) return;
-    const timer = window.setInterval(() => setNow(new Date()), 15000);
+    const timer = window.setInterval(() => setNow(new Date()), 60000);
     return () => window.clearInterval(timer);
   }, [isFlipped]);
+
+  // Mở khóa chấm ngay khi thẻ tiếp theo đã hiện: khóa chỉ cần chặn double-tap
+  // trên cùng một thẻ, không phải chờ đủ 180ms sau khi chấm (F6/F13).
+  useEffect(() => {
+    setIsRating(false);
+  }, [currentIndex]);
 
   useEffect(() => {
     return () => {
@@ -322,14 +362,38 @@ export default function Study({ user, profile }: StudyProps) {
   }, []);
 
   useEffect(() => {
-    if (cards.length > 0 && currentIndex < cards.length - 1) {
-      const nextCard = cards[currentIndex + 1];
-      const imagesToPrefetch = [nextCard.imageUrl, nextCard.backImageUrl].filter(Boolean) as string[];
-      imagesToPrefetch.forEach((url) => {
+    if (cards.length === 0) return;
+    // Prefetch 2 thẻ tới: ảnh (field + ảnh nhúng trong nội dung) và audio.
+    // Trước đây chỉ 1 thẻ và chỉ 2 URL ảnh nên lần nghe đầu tiên phải chờ mạng (F5).
+    const upcoming = [cards[currentIndex + 1], cards[currentIndex + 2]].filter(Boolean);
+    for (const nextCard of upcoming) {
+      const imageUrls = [
+        nextCard.imageUrl,
+        nextCard.backImageUrl,
+        ...(nextCard.frontImages || []),
+        ...(nextCard.backImages || []),
+        ...extractEmbeddedImageUrls(nextCard.front),
+        ...extractEmbeddedImageUrls(nextCard.back),
+      ].filter(Boolean) as string[];
+      imageUrls.forEach((url) => {
         if (!prefetchedImages.current.has(url)) {
           const img = new Image();
           img.src = url;
           prefetchedImages.current.add(url);
+        }
+      });
+      const audioUrls = [
+        ...(nextCard.frontAudio || []),
+        ...(nextCard.backAudio || []),
+        ...(nextCard.audioUrls || []),
+      ].filter(Boolean) as string[];
+      audioUrls.forEach((url) => {
+        if (!prefetchedAudio.current.has(url)) {
+          // Tạo Audio với preload để trình duyệt tải trước; không phát.
+          const audio = new Audio();
+          audio.preload = 'auto';
+          audio.src = url;
+          prefetchedAudio.current.add(url);
         }
       });
     }
@@ -521,6 +585,10 @@ export default function Study({ user, profile }: StudyProps) {
     finishStatsRef.current = finalStats;
     setIsFinished(true);
     setSaveStatus('saving');
+    // Số liệu bộ thẻ cache 5 phút theo signature deck doc — review không
+    // chạm deck doc nên sau buổi học Decks vẫn hiện số cũ; xoá cache của
+    // các deck trong phiên để lần mở sau đọc số mới (F11).
+    studyDeckKey.split(',').filter(Boolean).forEach((id) => invalidateDeckCardsCache(id));
     flushReviewQueue().catch((error) => console.warn('Review queue sync failed.', error));
     const duration = Math.round((Date.now() - startTimeRef.current) / 1000);
     setFinishSummary({ duration, ratings: { ...ratingCountsRef.current } });
@@ -600,8 +668,8 @@ export default function Study({ user, profile }: StudyProps) {
   }, [finishSession, setCurrentIndex]);
 
   const handleRate = useCallback((rating: SchedulerRating) => {
-    if (ratingLockRef.current || !currentCard || !user || !deckId) return;
-    ratingLockRef.current = true;
+    if (isRating || !currentCard || !user || !deckId) return;
+    setIsRating(true);
 
     const reviewTime = new Date();
     const { schedulerUpdate, historyEntry, leech } = reviewCard(currentCard, rating, reviewTime);
@@ -611,13 +679,13 @@ export default function Study({ user, profile }: StudyProps) {
       reviewed: statsBefore.reviewed + 1,
       correct: statsBefore.correct + (isCorrect ? 1 : 0),
     };
+    // Không copy toàn bộ reviewHistory vào state phiên: mảng dài dần được
+    // copy mỗi lần chấm (O(lịch sử + queue)); lịch sử đã được ghi lên
+    // server bằng arrayUnion trong flush, `lastReview` trong schedulerUpdate
+    // đã giữ mục mới nhất cho UI (F8).
     const updatedCard = {
       ...currentCard,
       ...schedulerUpdate,
-      reviewHistory: [
-        ...(Array.isArray(currentCard.reviewHistory) ? currentCard.reviewHistory : []),
-        historyEntry,
-      ],
     } as Flashcard;
 
     // Snapshot for Undo BEFORE any state moves on.
@@ -670,13 +738,17 @@ export default function Study({ user, profile }: StudyProps) {
 
     advanceCard(nextStats);
     window.setTimeout(() => {
-      ratingLockRef.current = false;
+      // Dạng state (không phải ref) để lần mở khóa nào cũng re-render và
+      // mở lại nút chấm — ref cũ khiến nút có thể kẹt ở busy sau khi lật
+      // thẻ trong <180ms (F13). Khóa còn được mở ngay khi thẻ đổi (effect
+      // theo currentIndex), nên timeout này chỉ là lưới an toàn.
+      setIsRating(false);
     }, 180);
-  }, [advanceCard, currentCard, deck?.ownerId, deckId, reviewCard, setCards, settings.volume, user]);
+  }, [advanceCard, currentCard, deck?.ownerId, deckId, isRating, reviewCard, setCards, settings.volume, user]);
 
   const handleUndo = useCallback(async () => {
-    if (ratingLockRef.current || !undoSnapshot || !user || !deckId) return;
-    ratingLockRef.current = true;
+    if (isRating || !undoSnapshot || !user || !deckId) return;
+    setIsRating(true);
     const snapshot = undoSnapshot;
     const restored = snapshot.cardBefore;
     // All undo writes target the card's own deck (merged sessions mix decks).
@@ -754,9 +826,9 @@ export default function Study({ user, profile }: StudyProps) {
 
       toast.success('Đã hoàn tác lần chấm vừa rồi.');
     } finally {
-      ratingLockRef.current = false;
+      setIsRating(false);
     }
-  }, [deck?.ownerId, deckId, setCards, setCurrentIndex, undoSnapshot, user]);
+  }, [deck?.ownerId, deckId, isRating, setCards, setCurrentIndex, undoSnapshot, user]);
 
   const saveControlUpdate = useCallback(async (card: Flashcard, update: Partial<Flashcard>) => {
     if (!deckId || !user) return;
@@ -780,18 +852,24 @@ export default function Study({ user, profile }: StudyProps) {
     }, { merge: true });
   }, [deck?.ownerId, deckId, setCards, user]);
 
-  const handleBuryCurrentCard = useCallback(async () => {
+  const handleBuryCurrentCard = useCallback(() => {
     if (!currentCard) return;
-    await saveControlUpdate(currentCard, { buriedUntil: getLocalTomorrowIso() });
+    // Chuyển thẻ trước, ghi Firestore sau: trước đây await mạng xong mới
+    // chuyển thẻ nên mạng chậm/mất mạng là đứng hình (F1).
     toast.success('Đã bury thẻ đến ngày mai.');
     advanceCard();
+    void saveControlUpdate(currentCard, { buriedUntil: getLocalTomorrowIso() }).catch(() => {
+      toast.warning('Chưa đồng bộ được thao tác bury — kiểm tra mạng rồi thử lại.');
+    });
   }, [advanceCard, currentCard, saveControlUpdate]);
 
-  const handleSuspendCurrentCard = useCallback(async () => {
+  const handleSuspendCurrentCard = useCallback(() => {
     if (!currentCard) return;
-    await saveControlUpdate(currentCard, { suspended: true, buriedUntil: '' });
     toast.success('Đã suspend thẻ.');
     advanceCard();
+    void saveControlUpdate(currentCard, { suspended: true, buriedUntil: '' }).catch(() => {
+      toast.warning('Chưa đồng bộ được thao tác suspend — kiểm tra mạng rồi thử lại.');
+    });
   }, [advanceCard, currentCard, saveControlUpdate]);
 
   const flipCard = useCallback(() => {
@@ -1064,7 +1142,7 @@ export default function Study({ user, profile }: StudyProps) {
         currentIndex={currentIndex}
         totalCards={cards.length}
         ratingPreviews={ratingPreviews}
-        busy={ratingLockRef.current}
+        busy={isRating}
         onFlip={flipCard}
         onRate={handleRate}
         onClose={() => navigate(isMergedStudy ? '/decks' : `/decks/${deckId}`)}

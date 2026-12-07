@@ -79,16 +79,28 @@ export interface DeckStudyStats {
 }
 
 export function computeDeckStudyStats(cards: DeckCardRecord[]): DeckStudyStats {
-  const learned = cards.filter(
-    (card) => (card.reps || card.repetitions || 0) > 0 || card.state === 'review',
-  ).length;
-  const mastered = cards.filter((card) => card.state === 'review').length;
-  const due = cards.filter((card) => isCardDue(card)).length;
-  const lastStudied = cards
-    .map((card) => (typeof card.lastReview === 'string' ? card.lastReview : card.lastReview?.reviewTime))
-    .filter(Boolean)
-    .sort((a, b) => new Date(String(b)).getTime() - new Date(String(a)).getTime())[0];
-
+  // Một lượt duy nhất thay cho 4 lần filter + 1 lần sort tìm max: mỗi lần
+  // render Decks trước đây chạy lại toàn bộ trên mọi deck (F16).
+  let learned = 0;
+  let mastered = 0;
+  let due = 0;
+  let lastStudied: string | undefined;
+  let lastStudiedMs = -Infinity;
+  for (const card of cards) {
+    if ((card.reps || card.repetitions || 0) > 0 || card.state === 'review') learned += 1;
+    if (card.state === 'review') mastered += 1;
+    if (isCardDue(card)) due += 1;
+    const lastReviewIso = typeof card.lastReview === 'string'
+      ? card.lastReview
+      : card.lastReview?.reviewTime;
+    if (lastReviewIso) {
+      const ms = Date.parse(lastReviewIso);
+      if (Number.isFinite(ms) && ms > lastStudiedMs) {
+        lastStudiedMs = ms;
+        lastStudied = lastReviewIso;
+      }
+    }
+  }
   return { learned, mastered, due, lastStudied };
 }
 

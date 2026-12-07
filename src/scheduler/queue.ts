@@ -1,11 +1,10 @@
 import {
-  isCardBuried,
-  isCardDue,
-  normalizeCardSchedule,
+  isNormalizedCardDue,
+  normalizeCardScheduleWithConfig,
   normalizeSchedulerConfig,
 } from './fsrsScheduler';
 import { getStudyDayKey } from './intervalCalculator';
-import type { SchedulerCardInput, SchedulerConfigInput } from '../models/fsrs';
+import type { NormalizedSchedulerCard, SchedulerCardInput, SchedulerConfigInput } from '../models/fsrs';
 
 export interface StudyQueues<T extends SchedulerCardInput> {
   learning: T[];
@@ -20,11 +19,16 @@ export interface StudyQueueLimits {
   reviewedToday?: number;
 }
 
-const dueTime = (card: SchedulerCardInput, now: Date) =>
-  new Date(normalizeCardSchedule(card, now).dueDate).getTime();
+/** Một thẻ cùng schedule đã chuẩn hóa của nó — chuẩn hóa đúng một lần rồi tái dùng. */
+interface NormalizedEntry<T extends SchedulerCardInput> {
+  card: T;
+  schedule: NormalizedSchedulerCard;
+}
 
-const sortByDueDate = <T extends SchedulerCardInput>(cards: T[], now: Date) =>
-  [...cards].sort((a, b) => dueTime(a, now) - dueTime(b, now));
+const dueTimeOf = (schedule: NormalizedSchedulerCard) => new Date(schedule.dueDate).getTime();
+
+const sortEntriesByDueDate = <T extends SchedulerCardInput>(entries: NormalizedEntry<T>[]) =>
+  [...entries].sort((a, b) => dueTimeOf(a.schedule) - dueTimeOf(b.schedule));
 
 const getSiblingKey = (card: SchedulerCardInput) =>
   card.siblingKey || card.noteId || card.clozeGroupId || '';
@@ -33,6 +37,18 @@ const applySiblingBury = <T extends SchedulerCardInput>(cards: T[], enabled: boo
   if (!enabled) return cards;
   const seen = new Set<string>();
   return cards.filter((card) => {
+    const key = getSiblingKey(card);
+    if (!key) return true;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+};
+
+const applySiblingBuryEntries = <T extends SchedulerCardInput>(entries: NormalizedEntry<T>[], enabled: boolean) => {
+  if (!enabled) return entries;
+  const seen = new Set<string>();
+  return entries.filter(({ card }) => {
     const key = getSiblingKey(card);
     if (!key) return true;
     if (seen.has(key)) return false;
@@ -53,12 +69,12 @@ export function sortCardsForStudy<T extends SchedulerCardInput>(
     review: 2,
     new: 3,
   };
-  const sorted = [...cards].sort((a, b) => {
-    const aSchedule = normalizeCardSchedule(a, now, normalizedConfig);
-    const bSchedule = normalizeCardSchedule(b, now, normalizedConfig);
-    return stateOrder[aSchedule.state] - stateOrder[bSchedule.state]
-      || new Date(aSchedule.dueDate).getTime() - new Date(bSchedule.dueDate).getTime();
-  });
+  // Mỗi thẻ chuẩn hóa đúng một lần; comparator chỉ đọc schedule đã tính sẵn.
+  const sorted = cards
+    .map((card) => ({ card, schedule: normalizeCardScheduleWithConfig(card, now, normalizedConfig) }))
+    .sort((a, b) => stateOrder[a.schedule.state] - stateOrder[b.schedule.state]
+      || dueTimeOf(a.schedule) - dueTimeOf(b.schedule))
+    .map(({ card }) => card);
 
   return applySiblingBury(sorted, normalizedConfig.burySiblings);
 }
@@ -70,24 +86,27 @@ export function buildStudyQueues<T extends SchedulerCardInput>(
   limits?: StudyQueueLimits,
 ): StudyQueues<T> {
   const normalizedConfig = normalizeSchedulerConfig(config);
-  const dueCards = cards.filter((card) => {
-    const schedule = normalizeCardSchedule(card, now, normalizedConfig);
-    return !schedule.suspended && !isCardBuried(card, now) && isCardDue(card, now);
-  });
+  // Chuẩn hóa mỗi thẻ đúng một lần rồi lọc/sắp xếp/nhóm trên schedule đó.
+  // Trước đây mỗi thẻ bị chuẩn hóa lại ở từng bước filter/sort/group (~10 lần).
+  const normalized: NormalizedEntry<T>[] = cards.map((card) => ({
+    card,
+    schedule: normalizeCardScheduleWithConfig(card, now, normalizedConfig),
+  }));
+  const dueEntries = normalized.filter(({ schedule }) => isNormalizedCardDue(schedule, now));
 
   const byState = (state: string) =>
-    sortByDueDate(dueCards.filter((card) => normalizeCardSchedule(card, now, normalizedConfig).state === state), now);
+    sortEntriesByDueDate(dueEntries.filter(({ schedule }) => schedule.state === state));
 
   // Bury runs AFTER due-date sorting (and on the queue in study order), so
   // the sibling that survives is the one due earliest / studied first. The
   // previous engine buried on the unsorted Firestore order, keeping an
   // arbitrary sibling.
-  const ordered = applySiblingBury(
+  const ordered = applySiblingBuryEntries(
     [...byState('learning'), ...byState('relearning'), ...byState('review'), ...byState('new')],
     normalizedConfig.burySiblings,
   );
   const group = (state: string) =>
-    ordered.filter((card) => normalizeCardSchedule(card, now, normalizedConfig).state === state);
+    ordered.filter(({ schedule }) => schedule.state === state).map(({ card }) => card);
 
   // Daily limits are real per-day limits: when the caller reports how many
   // cards were already introduced/reviewed today, only the remainder is

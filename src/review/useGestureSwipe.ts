@@ -84,9 +84,13 @@ export function useGestureSwipe({ disabled = false, onSwipe }: UseGestureSwipeOp
       }
 
       exitingRef.current = true;
-      await animate(x, swipe.exitX, { duration: 0.22 }).finished;
-      await onSwipe(swipe.rating);
-      reset();
+      // Chấm ngay khi đủ điều kiện vuốt — chờ animation thoát 220ms rồi mới
+      // chấm khiến mỗi lần vuốt trễ ~400ms (cộng lock 180ms). Animation thoát
+      // chạy nền trên thẻ cũ; khi thẻ mới đã hiện thì nó bị bỏ (F6).
+      void onSwipe(swipe.rating);
+      animate(x, swipe.exitX, { duration: 0.22 }).finished
+        .then(() => reset())
+        .catch(() => undefined);
     },
   }, {
     target: targetRef,

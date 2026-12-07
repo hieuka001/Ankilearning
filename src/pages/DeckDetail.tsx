@@ -36,7 +36,8 @@ import {
   SlidersHorizontal,
   CheckCheck,
   Tag,
-  ArrowRightLeft
+  ArrowRightLeft,
+  Upload
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { format } from 'date-fns';
@@ -53,6 +54,7 @@ import {
   normalizeCardSchedule,
 } from '../lib/spacedRepetition';
 import { getCategoryArt } from '../lib/categoryArt';
+import { compressCoverImage, COVER_COMPRESS_ERRORS, resolveCoverImage } from '../lib/coverImage';
 import { resolveDeckSchedulerConfig } from '../lib/deckOptions';
 import { extractTextFromDocument } from '../lib/documentText';
 import CardTypeFields from '../components/CardTypeFields';
@@ -310,7 +312,9 @@ export default function DeckDetail({ user, profile }: DeckDetailProps) {
   const [isGeneratingMindmap, setIsGeneratingMindmap] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [isEditingDeck, setIsEditingDeck] = useState(false);
-  const [editedDeck, setEditedDeck] = useState({ name: '', category: '', color: '', tags: '' });
+  const [editedDeck, setEditedDeck] = useState({ name: '', category: '', color: '', tags: '', coverImage: null as string | null });
+  const [isCompressingCover, setIsCompressingCover] = useState(false);
+  const coverInputRef = useRef<HTMLInputElement>(null);
   // Deck snapshots must not clobber the edit form while the user is typing in it.
   const isEditingDeckRef = useRef(false);
   useEffect(() => { isEditingDeckRef.current = isEditingDeck; }, [isEditingDeck]);
@@ -349,7 +353,8 @@ export default function DeckDetail({ user, profile }: DeckDetailProps) {
             name: deckData.name,
             category: deckData.category,
             color: deckData.color || '#10b981',
-            tags: deckData.tags?.join(', ') || ''
+            tags: deckData.tags?.join(', ') || '',
+            coverImage: typeof deckData.coverImage === 'string' ? deckData.coverImage : null,
           });
         }
       } else {
@@ -733,7 +738,9 @@ export default function DeckDetail({ user, profile }: DeckDetailProps) {
         name: editedDeck.name,
         category: editedDeck.category,
         color: editedDeck.color,
-        tags: editedDeck.tags.split(',').map(tag => tag.trim()).filter(tag => tag !== '')
+        tags: editedDeck.tags.split(',').map(tag => tag.trim()).filter(tag => tag !== ''),
+        // Xoá ảnh tự tải lên → gỡ trường khỏi Firestore để quay về ảnh danh mục.
+        coverImage: editedDeck.coverImage === null ? deleteField() : editedDeck.coverImage,
       });
       toast.success("Đã cập nhật thông tin bộ thẻ.");
       setIsEditingDeck(false);
@@ -742,6 +749,25 @@ export default function DeckDetail({ user, profile }: DeckDetailProps) {
       toast.error("Lỗi khi cập nhật bộ thẻ.");
     } finally {
       setIsUpdatingDeck(false);
+    }
+  };
+
+  /** Ảnh bìa tự tải lên trong dialog sửa bộ thẻ: nén client-side (≤150KB). */
+  const handleCoverFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setIsCompressingCover(true);
+    try {
+      const result = await compressCoverImage(file);
+      if (result.ok && result.dataUrl) {
+        setEditedDeck((prev) => ({ ...prev, coverImage: result.dataUrl }));
+        toast.success('Đã tải ảnh bìa lên.');
+      } else {
+        toast.error(COVER_COMPRESS_ERRORS[result.reason ?? 'unsupported']);
+      }
+    } finally {
+      setIsCompressingCover(false);
     }
   };
 
@@ -1172,11 +1198,19 @@ export default function DeckDetail({ user, profile }: DeckDetailProps) {
     <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500">
       <div className="relative h-24 md:h-32 overflow-hidden rounded-3xl shadow-lg">
         <img
-          src={getCategoryArt(deck.category)}
+          src={resolveCoverImage(deck)}
           alt=""
           loading="lazy"
           decoding="async"
           className="h-full w-full object-cover"
+          onError={(e) => {
+            // Ảnh tự tải lên hỏng (hiếm) → quay về ảnh bìa theo danh mục, chỉ thử một lần.
+            const img = e.currentTarget;
+            if (!img.dataset.fallbackApplied) {
+              img.dataset.fallbackApplied = '1';
+              img.src = getCategoryArt(deck.category);
+            }
+          }}
         />
         <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-emerald-600/30 via-emerald-500/10 to-teal-500/25" />
       </div>
@@ -1321,6 +1355,49 @@ export default function DeckDetail({ user, profile }: DeckDetailProps) {
                   ))}
                 </div>
               </div>
+            </div>
+            <div className="space-y-2">
+              <label className="text-xs font-extrabold text-zinc-400 uppercase tracking-widest">Ảnh bìa</label>
+              <div className="relative overflow-hidden rounded-2xl border border-zinc-200 dark:border-white/10">
+                <img
+                  src={editedDeck.coverImage || getCategoryArt(editedDeck.category)}
+                  alt="Xem trước ảnh bìa"
+                  className="h-24 w-full object-cover"
+                />
+                <span className="absolute bottom-2 left-3 rounded-lg bg-black/45 px-2 py-0.5 text-[10px] font-bold uppercase tracking-widest text-white backdrop-blur-sm">
+                  {editedDeck.coverImage ? 'Ảnh tùy chỉnh' : 'Ảnh theo danh mục'}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => coverInputRef.current?.click()}
+                  disabled={isCompressingCover}
+                  className="h-11 rounded-xl gap-2 font-bold"
+                >
+                  {isCompressingCover ? <Loader2 className="animate-spin w-4 h-4" /> : <Upload className="w-4 h-4" />}
+                  {editedDeck.coverImage ? 'Đổi ảnh bìa' : 'Tải ảnh bìa lên'}
+                </Button>
+                {editedDeck.coverImage && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={() => setEditedDeck((prev) => ({ ...prev, coverImage: null }))}
+                    className="h-11 rounded-xl gap-2 font-bold text-rose-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-900/20"
+                  >
+                    <CloseIcon className="w-4 h-4" />
+                    Xóa ảnh, dùng ảnh danh mục
+                  </Button>
+                )}
+              </div>
+              <input
+                type="file"
+                ref={coverInputRef}
+                className="hidden"
+                accept="image/*"
+                onChange={handleCoverFileChange}
+              />
             </div>
           </div>
           <DialogFooter>

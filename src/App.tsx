@@ -17,7 +17,6 @@ import {
   Library,
   LogOut,
   Menu,
-  Mic,
   PlusCircle,
   RefreshCw,
   Search as SearchIcon,
@@ -65,13 +64,11 @@ const AIHelper = lazy(() => import('./pages/AIHelper'));
 const Search = lazy(() => import('./pages/Search'));
 const Settings = lazy(() => import('./pages/Settings'));
 const Assessment = lazy(() => import('./pages/Assessment'));
-const VoiceToCard = lazy(() => import('./pages/VoiceToCard'));
 
 const navItems = [
   { to: '/', label: 'Tổng quan', icon: <LayoutDashboard size={17} /> },
   { to: '/decks', label: 'Bộ thẻ', icon: <Library size={17} /> },
   { to: '/create-deck', label: 'Tạo bộ thẻ', icon: <PlusCircle size={17} /> },
-  { to: '/voice-to-card', label: 'Thẻ từ giọng nói', icon: <Mic size={17} /> },
   { to: '/assessment', label: 'Kiểm tra', icon: <BrainCircuit size={17} /> },
   { to: '/ai-helper', label: 'Trợ lý AI', icon: <Sparkles size={17} /> },
   { to: '/search', label: 'Tìm kiếm', icon: <SearchIcon size={17} /> },
@@ -90,7 +87,6 @@ const pageMeta: { prefix: string; title: string; description: string }[] = [
   { prefix: '/decks/', title: 'Chi tiết bộ thẻ', description: 'Quản lý thẻ, tiến độ và lịch ôn của bộ này.' },
   { prefix: '/decks', title: 'Bộ thẻ', description: 'Tất cả bộ thẻ của bạn và của cộng đồng.' },
   { prefix: '/create-deck', title: 'Tạo bộ thẻ', description: 'Tạo thẻ thủ công, bằng AI hoặc nhập từ Anki.' },
-  { prefix: '/voice-to-card', title: 'Thẻ từ giọng nói', description: 'Nói và để AI chuyển thành thẻ ghi nhớ.' },
   { prefix: '/assessment', title: 'Kiểm tra', description: 'Luyện đề trắc nghiệm từ chính bộ thẻ của bạn.' },
   { prefix: '/ai-helper', title: 'Trợ lý AI', description: 'Hỏi đáp, tạo thẻ và sơ đồ tư duy bằng Gemini.' },
   { prefix: '/search', title: 'Tìm kiếm', description: 'Tìm thẻ và bộ thẻ trong toàn bộ thư viện.' },
@@ -908,7 +904,6 @@ function AnimatedRoutes({
           <Route path="/decks/:deckId" element={<DeckDetail user={user} profile={profile} />} />
           <Route path="/study/:deckId" element={<Study user={user} profile={profile} />} />
           <Route path="/create-deck" element={<CreateDeck user={user} profile={profile} />} />
-          <Route path="/voice-to-card" element={<VoiceToCard user={user} profile={profile} />} />
           <Route path="/assessment" element={<Assessment user={user} profile={profile} />} />
           <Route path="/ai-helper" element={<AIHelper user={user} profile={profile} />} />
           <Route path="/search" element={<Search user={user} />} />

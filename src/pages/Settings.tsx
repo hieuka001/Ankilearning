@@ -35,7 +35,7 @@ import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { db } from '../firebase';
 import { useSettings } from '../contexts/SettingsContext';
-import { AMBIENT_CONTROL_EVENT } from '../components/BackgroundMusic';
+import { AMBIENT_TRACKS, resolveAmbientTrack } from '../lib/ambientTracks';
 import { playSound } from '../lib/sounds';
 import { UserProfile } from '../types';
 import { toast } from 'sonner';
@@ -283,13 +283,10 @@ export default function Settings({ user, profile }: SettingsProps) {
   const currentLanguage = normalizeLanguage(profile?.settings?.language || settings.language);
 
   const handleBackgroundMusicChange = (enabled: boolean) => {
+    // Một đường điều khiển duy nhất: BackgroundMusic theo dõi
+    // settings.backgroundMusic. Trước đây hàm này vừa updateSettings vừa
+    // dispatch event điều khiển nên start/stop chạy 2 lần mỗi lần bật/tắt.
     updateSettings({ backgroundMusic: enabled });
-    window.dispatchEvent(new CustomEvent(AMBIENT_CONTROL_EVENT, {
-      detail: {
-        enabled,
-        volume: settings.volume ?? 0.5
-      }
-    }));
   };
 
   const handleAvatarFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -890,9 +887,35 @@ export default function Settings({ user, profile }: SettingsProps) {
             <SettingRow
               icon={<Music className="h-4 w-4" />}
               title="Nhạc nền tập trung"
-              description="Nhạc nền là một file âm thanh phát lặp nhẹ nhàng; file chỉ được tải về khi bạn bật tính năng này."
+              description="Ba bản nhạc nền tự tạo, phát lặp liền mạch; file chỉ được tải về khi bạn bật tính năng này."
               action={<Switch checked={settings.backgroundMusic} onCheckedChange={handleBackgroundMusicChange} />}
             />
+            {settings.backgroundMusic && (
+              <div className="py-5">
+                <p className="text-sm font-semibold text-zinc-950 dark:text-white">Chọn bản nhạc</p>
+                <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">Đổi bản nhạc khi đang phát sẽ chuyển ngay sang bản mới.</p>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  {AMBIENT_TRACKS.map((track) => {
+                    const selected = resolveAmbientTrack(settings.backgroundMusicTrack).id === track.id;
+                    return (
+                      <button
+                        key={track.id}
+                        type="button"
+                        onClick={() => updateSettings({ backgroundMusicTrack: track.id })}
+                        className={`rounded-full px-4 py-2 text-left transition-all ${
+                          selected
+                            ? 'bg-primary text-white shadow-lg shadow-primary/25'
+                            : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-white/5 dark:text-zinc-300 dark:hover:bg-white/10'
+                        }`}
+                      >
+                        <span className="block text-xs font-bold">{track.label}</span>
+                        <span className={`block text-[11px] ${selected ? 'text-white/80' : 'text-zinc-400'}`}>{track.description}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             <div className="py-5">
               <div className="mb-4 flex items-center justify-between gap-4">
                 <div>

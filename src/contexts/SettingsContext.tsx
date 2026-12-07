@@ -12,6 +12,7 @@ import {
   normalizeSchedulerConfig,
   type SchedulerConfig,
 } from '../lib/spacedRepetition';
+import { DEFAULT_AMBIENT_TRACK_ID, isAmbientTrackId } from '../lib/ambientTracks';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
 
@@ -22,6 +23,8 @@ interface Settings {
   theme: ThemePreference;
   soundEffects: boolean;
   backgroundMusic: boolean;
+  /** Bản nhạc nền đang chọn (id trong src/lib/ambientTracks.ts). */
+  backgroundMusicTrack: string;
   volume: number;
   language: string;
   /**
@@ -50,6 +53,7 @@ const defaultSettings: Settings = {
   theme: 'system',
   soundEffects: true,
   backgroundMusic: false,
+  backgroundMusicTrack: DEFAULT_AMBIENT_TRACK_ID,
   volume: 0.5,
   language: 'vi',
   geminiApiKey: '',
@@ -100,6 +104,9 @@ const readSavedSettings = (): Settings => {
       geminiApiKey: '',
       aiApiKey: '',
       theme,
+      backgroundMusicTrack: isAmbientTrackId(parsed.backgroundMusicTrack)
+        ? parsed.backgroundMusicTrack
+        : defaultSettings.backgroundMusicTrack,
       volume: typeof parsed.volume === 'number' ? Math.min(Math.max(parsed.volume, 0), 1) : defaultSettings.volume,
       scheduler: normalizeSchedulerConfig(parsed.scheduler),
     };

@@ -114,13 +114,13 @@ export async function enqueueReviewSync(input: ReviewSyncInput) {
 
   await Promise.all([
     saveReviewResult(record),
+    // Cache chỉ giữ schedule mới nhất + lịch sử cũ đã có: không copy toàn
+    // bộ reviewHistory vào cache mỗi lần chấm (mảng dài dần, O(lịch sử)
+    // mỗi lần chấm); lịch sử đầy đủ vẫn được ghi lên server bằng arrayUnion
+    // trong applyRecord (F8).
     upsertCachedCard(input.userId, input.deckId, {
       ...input.card,
       ...input.schedulerUpdate,
-      reviewHistory: [
-        ...(Array.isArray(input.card.reviewHistory) ? input.card.reviewHistory : []),
-        input.historyEntry,
-      ],
     }),
   ]);
 

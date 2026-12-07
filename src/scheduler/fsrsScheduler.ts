@@ -298,8 +298,20 @@ export const normalizeCardSchedule = (
   rawCard: SchedulerCardInput,
   now = new Date(),
   rawConfig?: SchedulerConfigInput,
+): NormalizedSchedulerCard =>
+  normalizeCardScheduleWithConfig(rawCard, now, normalizeSchedulerConfig(rawConfig));
+
+/**
+ * Normalize một thẻ với config ĐÃ chuẩn hóa (không gọi normalizeSchedulerConfig
+ * lại). Các vòng lặp nóng (build queue, sort, preview) chuẩn hóa config một
+ * lần rồi dùng bản này cho mọi thẻ — trước đây mỗi thẻ bị chuẩn hóa lại
+ * ~10 lần (map/clamp 21 trọng số FSRS mỗi lần).
+ */
+export const normalizeCardScheduleWithConfig = (
+  rawCard: SchedulerCardInput,
+  now: Date,
+  config: SchedulerConfig,
 ): NormalizedSchedulerCard => {
-  const config = normalizeSchedulerConfig(rawConfig);
   const legacyInterval = Math.max(0, toFiniteNumber(rawCard.interval, 0));
   const scheduledDays = Math.max(0, toFiniteNumber(rawCard.scheduledDays, legacyInterval));
   const reps = Math.max(0, toPositiveInteger(rawCard.reps ?? rawCard.repetitions, 0));
@@ -393,6 +405,25 @@ const STATE_FROM_FSRS: Record<number, CardState> = {
 
 const toFsrsSteps = (steps: SchedulerStep[]): Steps =>
   steps.map((step) => `${step.amount}${step.unit === 'minute' ? 'm' : 'd'}`) as unknown as Steps;
+
+/**
+ * Cache engine ts-fsrs theo bộ tham số: engine không giữ state, tạo mới
+ * mỗi lần chấm/preview (4 lần cho mỗi lần hiện preview) là lãng phí thuần.
+ * Map module-level, key là JSON của tham số (gồm cả weights cá nhân hoá).
+ */
+type FsrsEngine = ReturnType<typeof fsrs>;
+const fsrsEngineCache = new Map<string, FsrsEngine>();
+
+function getFsrsEngine(config: SchedulerConfig): FsrsEngine {
+  const params = toFsrsParameters(config);
+  const key = JSON.stringify(params);
+  let engine = fsrsEngineCache.get(key);
+  if (!engine) {
+    engine = fsrs(params);
+    fsrsEngineCache.set(key, engine);
+  }
+  return engine;
+}
 
 const toFsrsParameters = (config: SchedulerConfig): Partial<FSRSParameters> => ({
   request_retention: config.desiredRetention,
@@ -560,8 +591,8 @@ export function calculateSchedulerReview(
   now = new Date(),
 ): SchedulerResult {
   const config = normalizeSchedulerConfig(rawConfig);
-  const card = normalizeCardSchedule(rawCard, now, config);
-  const engine = fsrs(toFsrsParameters(config));
+  const card = normalizeCardScheduleWithConfig(rawCard, now, config);
+  const engine = getFsrsEngine(config);
   const { card: nextCard } = engine.next(toFsrsCard(card, config), now, RATING_TO_GRADE[rating]);
 
   const state = STATE_FROM_FSRS[nextCard.state] || 'review';
@@ -631,13 +662,15 @@ export const isCardBuried = (card: SchedulerCardInput, now = new Date()) => {
   return Number.isFinite(buriedUntil.getTime()) && buriedUntil > now;
 };
 
-export const isCardDue = (card: SchedulerCardInput, now = new Date()) => {
-  const schedule = normalizeCardSchedule(card, now);
+/** Kiểm tra đến hạn trên một schedule ĐÃ chuẩn hóa (không chuẩn hóa lại). */
+export const isNormalizedCardDue = (schedule: NormalizedSchedulerCard, now = new Date()) => {
   if (schedule.suspended || isCardBuried(schedule, now)) return false;
-
   const dueDate = new Date(schedule.dueDate);
   return Number.isFinite(dueDate.getTime()) && dueDate <= now;
 };
+
+export const isCardDue = (card: SchedulerCardInput, now = new Date()) =>
+  isNormalizedCardDue(normalizeCardSchedule(card, now), now);
 
 export const getLocalTomorrowIso = (now = new Date()) => {
   const tomorrow = new Date(now);

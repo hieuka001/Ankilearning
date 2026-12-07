@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useMemo, useState, useEffect } from 'react';
 import { collection, query, where, orderBy, onSnapshot, getDocs } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { User } from 'firebase/auth';
@@ -35,12 +35,17 @@ import {
   type DeckTreeNode,
 } from '../lib/deckAnalytics';
 import { getCategoryArt } from '../lib/categoryArt';
+import { resolveCoverImage } from '../lib/coverImage';
 import { addDoc } from 'firebase/firestore';
 import { useRef } from 'react';
 
 interface DecksProps {
   user: User | null;
 }
+
+/** Tổng số thẻ của một nhánh cây deck — hàm thuần, dùng ở module scope để useMemo không bắt closure. */
+const branchTotalCards = (node: DeckTreeNode<Deck>) =>
+  node.descendantDecks.reduce((sum, deck) => sum + (deck.cardCount || 0), 0);
 
 export default function Decks({ user }: DecksProps) {
   const { settings } = useSettings();
@@ -267,9 +272,6 @@ export default function Decks({ user }: DecksProps) {
     return `/study/${primaryId}?decks=${node.descendantIds.join(',')}`;
   };
 
-  const branchTotalCards = (node: DeckTreeNode<Deck>) =>
-    node.descendantDecks.reduce((sum, deck) => sum + (deck.cardCount || 0), 0);
-
   // Display rows: while searching we keep the flat filtered list (grouping
   // would hide matches under collapsed parents); otherwise decks are
   // grouped into the '::' tree — parents show branch-aggregate stats and
@@ -289,58 +291,63 @@ export default function Decks({ user }: DecksProps) {
     | { kind: 'virtual'; key: string; node: DeckTreeNode<Deck>; depth: number };
 
   const isSearching = searchTerm.trim().length > 0;
-  const displayRows: DeckDisplayRow[] = [];
-  if (isSearching) {
-    filteredDecks.forEach((deck) => {
-      displayRows.push({
-        kind: 'deck',
-        key: deck.id,
-        deck,
-        stats: deckStats[deck.id] || { learned: 0, mastered: 0, due: 0 },
-        totalCards: deck.cardCount || 0,
-        title: deck.name,
-        depth: 0,
+  // Cây deck + danh sách hàng chỉ dựng lại khi dữ liệu đổi: trước đây mỗi
+  // lần render (mỗi ký tự tìm kiếm, mỗi snapshot) đều dựng lại toàn bộ (F16).
+  const displayRows: DeckDisplayRow[] = useMemo(() => {
+    const rows: DeckDisplayRow[] = [];
+    if (isSearching) {
+      filteredDecks.forEach((deck) => {
+        rows.push({
+          kind: 'deck',
+          key: deck.id,
+          deck,
+          stats: deckStats[deck.id] || { learned: 0, mastered: 0, due: 0 },
+          totalCards: deck.cardCount || 0,
+          title: deck.name,
+          depth: 0,
+        });
       });
-    });
-  } else {
-    const walkRows = (nodes: DeckTreeNode<Deck>[], depth: number) => {
-      nodes.forEach((node) => {
-        const parentPath = node.name.includes('::')
-          ? node.name.slice(0, node.name.lastIndexOf('::'))
-          : undefined;
-        if (!node.deck) {
-          displayRows.push({ kind: 'virtual', key: `virtual:${node.name}`, node, depth });
-        } else if (node.children.length > 0) {
-          displayRows.push({
-            kind: 'deck',
-            key: node.deck.id,
-            deck: node.deck,
-            stats: aggregateDeckStats(deckStats, node.descendantIds),
-            totalCards: branchTotalCards(node),
-            title: node.segment,
-            parentPath,
-            depth,
-            parentNode: node,
-          });
-        } else {
-          displayRows.push({
-            kind: 'deck',
-            key: node.deck.id,
-            deck: node.deck,
-            stats: deckStats[node.deck.id] || { learned: 0, mastered: 0, due: 0 },
-            totalCards: node.deck.cardCount || 0,
-            title: depth > 0 ? node.segment : node.deck.name,
-            parentPath,
-            depth,
-          });
-        }
-        if (!collapsedNodes.has(node.name)) {
-          walkRows(node.children, depth + 1);
-        }
-      });
-    };
-    walkRows(buildDeckTree(filteredDecks), 0);
-  }
+    } else {
+      const walkRows = (nodes: DeckTreeNode<Deck>[], depth: number) => {
+        nodes.forEach((node) => {
+          const parentPath = node.name.includes('::')
+            ? node.name.slice(0, node.name.lastIndexOf('::'))
+            : undefined;
+          if (!node.deck) {
+            rows.push({ kind: 'virtual', key: `virtual:${node.name}`, node, depth });
+          } else if (node.children.length > 0) {
+            rows.push({
+              kind: 'deck',
+              key: node.deck.id,
+              deck: node.deck,
+              stats: aggregateDeckStats(deckStats, node.descendantIds),
+              totalCards: branchTotalCards(node),
+              title: node.segment,
+              parentPath,
+              depth,
+              parentNode: node,
+            });
+          } else {
+            rows.push({
+              kind: 'deck',
+              key: node.deck.id,
+              deck: node.deck,
+              stats: deckStats[node.deck.id] || { learned: 0, mastered: 0, due: 0 },
+              totalCards: node.deck.cardCount || 0,
+              title: depth > 0 ? node.segment : node.deck.name,
+              parentPath,
+              depth,
+            });
+          }
+          if (!collapsedNodes.has(node.name)) {
+            walkRows(node.children, depth + 1);
+          }
+        });
+      };
+      walkRows(buildDeckTree(filteredDecks), 0);
+    }
+    return rows;
+  }, [collapsedNodes, deckStats, filteredDecks, isSearching]);
 
   const renderVirtualParentRow = (node: DeckTreeNode<Deck>, depth: number) => {
     const stats = aggregateDeckStats(deckStats, node.descendantIds);
@@ -519,11 +526,19 @@ export default function Decks({ user }: DecksProps) {
               <Card className="cv-auto card-hover deck-card-premium hover:shadow-2xl hover:-tranzinc-y-2 transition-all duration-500 border shadow-xl group overflow-hidden h-full flex flex-col rounded-3xl">
                 <div className="relative h-28 w-full shrink-0 overflow-hidden">
                   <img
-                    src={getCategoryArt(deck.category)}
+                    src={resolveCoverImage(deck)}
                     alt=""
                     loading="lazy"
                     decoding="async"
                     className="h-full w-full object-cover"
+                    onError={(e) => {
+                      // Ảnh tự tải lên hỏng (hiếm) → quay về ảnh bìa theo danh mục, chỉ thử một lần.
+                      const img = e.currentTarget;
+                      if (!img.dataset.fallbackApplied) {
+                        img.dataset.fallbackApplied = '1';
+                        img.src = getCategoryArt(deck.category);
+                      }
+                    }}
                   />
                   <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-transparent via-transparent to-card" />
                   <span
