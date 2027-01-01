@@ -66,8 +66,14 @@ export function isDesktopShell(): boolean {
     __TAURI__?: unknown;
   };
 
+  // The localStorage marker alone must NOT count: opening a ?shell=tauri
+  // link in a regular browser plants it, and then every login click was
+  // routed to /__desktop_auth, which only the shell intercepts — in a
+  // browser that dead-ends back on the login screen (reported 2027-01-01).
+  // The shell always carries the UA token or Tauri globals, so requiring
+  // one of those loses nothing.
+  void marked;
   cached =
-    marked ||
     ua.includes('AnkiLearningDesktop') ||
     w.__TAURI_INTERNALS__ !== undefined ||
     w.__TAURI__ !== undefined;

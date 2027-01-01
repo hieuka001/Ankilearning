@@ -512,6 +512,13 @@ export default function App() {
   // to sign in there (see pages/DesktopAuth). The page is standalone: it
   // must render regardless of this browser profile's own auth state, so it
   // bypasses both the loading gate and the login gate below.
+  if (window.location.pathname === '/__desktop_auth' && !isDesktopShell()) {
+    // Regular browser reached the shell-only trigger (stale shell marker
+    // or a copied link): send it to the web sign-in flow instead of
+    // dead-ending on the login screen.
+    window.location.replace('/desktop-auth?return=web');
+    return null;
+  }
   if (window.location.pathname === '/desktop-auth') {
     return (
       <>
