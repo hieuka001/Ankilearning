@@ -155,8 +155,19 @@
     scroll-behavior: smooth;
   }
 
+  /* Lock the page horizontally: wide decorative elements must never let
+     the whole app pan left/right on phones (reported 2027-01-01).
+     `clip` (not `hidden`) keeps position: sticky working. */
+  html,
+  body,
+  #root {
+    max-width: 100%;
+    overflow-x: clip;
+  }
+
   body {
     @apply bg-background text-foreground antialiased;
+    overscroll-behavior-x: none;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
