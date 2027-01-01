@@ -161,7 +161,12 @@
   html,
   body,
   #root {
+    width: 100%;
     max-width: 100%;
+    /* Older iOS Safari (the installed shell) ignores `clip`; `hidden`
+       first as the fallback it understands, `clip` overrides where
+       supported so position: sticky keeps working there. */
+    overflow-x: hidden;
     overflow-x: clip;
   }
 
