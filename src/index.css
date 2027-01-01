@@ -249,6 +249,14 @@
     animation: pageIn 320ms ease-out both;
   }
 
+  /* Older iOS compositing ghosts the whole page (doubled headers/cards)
+     while a transform entrance runs — touch devices get a plain fade. */
+  @media (pointer: coarse) {
+    .animate-page-in {
+      animation: pageFade 200ms ease-out both;
+    }
+  }
+
   /* Skip layout/paint for off-screen grid cells and list rows; the
      intrinsic size keeps scrollbar geometry stable while they are skipped. */
   .cv-auto {
@@ -1359,6 +1367,16 @@
   to {
     opacity: 1;
     transform: translateY(0);
+  }
+}
+
+@keyframes pageFade {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
   }
 }
 

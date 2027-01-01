@@ -1222,10 +1222,10 @@ export default function DeckDetail({ user, profile }: DeckDetailProps) {
             </Button>
           </Link>
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2 group">
-              <h1 className="text-2xl md:text-4xl font-extrabold text-zinc-900 dark:text-white tracking-tight truncate flex items-center gap-3">
-                <span className="w-3 h-8 rounded-full" style={{ backgroundColor: deck.color || '#10b981' }} />
-                {deck.name}
+            <div className="flex min-w-0 items-center gap-2 group">
+              <h1 className="text-2xl md:text-4xl font-extrabold text-zinc-900 dark:text-white tracking-tight flex min-w-0 items-center gap-3">
+                <span className="w-3 h-8 shrink-0 rounded-full" style={{ backgroundColor: deck.color || '#10b981' }} />
+                <span className="min-w-0 truncate">{deck.name}</span>
               </h1>
               {deck.ownerId === user?.uid && (
                 <Button 

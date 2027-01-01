@@ -387,17 +387,28 @@ export const ReviewCard = memo(function ReviewCard({
   }, []);
 
   return (
-    <section className="mx-auto flex min-h-[calc(100vh-148px)] w-full flex-col items-center justify-center gap-4 px-3 py-4">
+    <section className="mx-auto flex min-h-[calc(100vh-148px)] w-full flex-col items-center justify-center gap-4 px-3 pb-4 pt-[calc(1rem+env(safe-area-inset-top))]">
       <div className="flex w-full max-w-[420px] items-center justify-between gap-3">
         <div className="flex items-center gap-2">
-          <Button type="button" variant="ghost" size="icon" className="h-10 w-10 rounded-xl" onClick={onClose} aria-label="Đóng phiên học" title="Đóng phiên học">
+          {/* Exit must be unmissable on phones (user report 2027-01-02):
+              48px tall, labelled, solid background — the old 40px ghost
+              X was hard to tap, especially under the notch. */}
+          <Button
+            type="button"
+            variant="outline"
+            className="h-12 min-w-[104px] gap-1.5 rounded-2xl border-zinc-300 bg-white px-4 text-base font-bold text-zinc-900 shadow-sm active:scale-95 dark:border-white/20 dark:bg-zinc-900 dark:text-white"
+            onClick={onClose}
+            aria-label="Thoát phiên học"
+            title="Thoát phiên học"
+          >
             <X className="h-5 w-5" />
+            Thoát
           </Button>
-          <Button type="button" variant="ghost" size="icon" className="h-10 w-10 rounded-xl" onClick={onBury} aria-label="Bury thẻ đến ngày mai" title="Bury — để thẻ này sang ngày mai">
-            <Archive className="h-4 w-4" />
+          <Button type="button" variant="ghost" size="icon" className="h-11 w-11 rounded-xl" onClick={onBury} aria-label="Bury thẻ đến ngày mai" title="Bury — để thẻ này sang ngày mai">
+            <Archive className="h-5 w-5" />
           </Button>
-          <Button type="button" variant="ghost" size="icon" className="h-10 w-10 rounded-xl" onClick={onSuspend} aria-label="Tạm dừng thẻ" title="Suspend — tạm dừng thẻ, không ôn nữa cho tới khi mở lại">
-            <Ban className="h-4 w-4" />
+          <Button type="button" variant="ghost" size="icon" className="h-11 w-11 rounded-xl" onClick={onSuspend} aria-label="Tạm dừng thẻ" title="Suspend — tạm dừng thẻ, không ôn nữa cho tới khi mở lại">
+            <Ban className="h-5 w-5" />
           </Button>
         </div>
         <div className="min-w-0 flex-1 text-right">
