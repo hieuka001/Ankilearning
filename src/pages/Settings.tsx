@@ -174,6 +174,22 @@ function SettingRow({ icon, title, description, action }: SettingRowProps) {
 export default function Settings({ user, profile }: SettingsProps) {
   const { settings, updateSettings } = useSettings();
   const [geminiApiKey, setGeminiApiKey] = useState(profile?.settings?.geminiApiKey || profile?.settings?.aiApiKey || '');
+  const [sharedAiConfigured, setSharedAiConfigured] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    import('../services/aiService')
+      .then(({ getSharedAiStatus }) => getSharedAiStatus())
+      .then((status) => {
+        if (!cancelled) setSharedAiConfigured(status.configured);
+      })
+      .catch(() => {
+        if (!cancelled) setSharedAiConfigured(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [isSaving, setIsSaving] = useState(false);
   const [isSavingReminder, setIsSavingReminder] = useState(false);
   const [isSavingProfile, setIsSavingProfile] = useState(false);
@@ -1216,10 +1232,14 @@ export default function Settings({ user, profile }: SettingsProps) {
             <p className="mt-6 text-xs font-semibold uppercase text-zinc-500 dark:text-zinc-400">Công cụ AI</p>
             <h2 className="mt-2 text-2xl font-semibold text-zinc-950 dark:text-white">Gemini API</h2>
             <p className="mt-3 max-w-md text-sm leading-6 text-zinc-500 dark:text-zinc-400">
-              App dùng cùng một key Gemini cho tạo thẻ, trợ lý học tập và luyện đề.
+              {sharedAiConfigured
+                ? 'AI dùng chung đã sẵn sàng: bạn dùng ngay không cần key, tối đa 60 lượt mỗi ngày.'
+                : sharedAiConfigured === false
+                  ? 'AI dùng chung chưa sẵn sàng, app đang dùng key cá nhân của bạn.'
+                  : 'Đang kiểm tra AI dùng chung…'}
             </p>
             <p className="mt-3 max-w-md text-sm leading-6 text-zinc-600 dark:text-zinc-300">
-              Key được lưu trong tài khoản Firestore của chính bạn để đồng bộ giữa các thiết bị; không còn lưu ở localStorage của trình duyệt.
+              Ô key bên cạnh là tuỳ chọn dự phòng: dán key Gemini của riêng bạn nếu muốn dùng thêm khi hết lượt dùng chung. Key được lưu trong tài khoản Firestore của chính bạn để đồng bộ giữa các thiết bị.
             </p>
             <a
               href="https://aistudio.google.com/apikey"
@@ -1234,7 +1254,7 @@ export default function Settings({ user, profile }: SettingsProps) {
 
           <div className="p-6">
             <label htmlFor="gemini-key" className="text-xs font-semibold uppercase text-zinc-500 dark:text-zinc-400">
-              Gemini API Key
+              Gemini API Key cá nhân (tuỳ chọn dự phòng)
             </label>
             <div className="mt-3 flex flex-col gap-3 md:flex-row">
               <Input

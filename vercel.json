@@ -5,7 +5,7 @@
       "destination": "https://anki-learning-78dac.firebaseapp.com/__/auth/:path*"
     },
     {
-      "source": "/(.*)",
+      "source": "/((?!api/).*)",
       "destination": "/index.html"
     }
   ]

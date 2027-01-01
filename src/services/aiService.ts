@@ -1,10 +1,12 @@
 import { GoogleGenAI, Type } from "@google/genai";
 
-// Gemini 3.8 Flash: model Flash mới nhất, có free tier (giới hạn ~20 lượt/ngày
-// cho mỗi project ở tier miễn phí). Khi hết quota, callAI tự chuyển sang
-// 3.5 Flash-Lite (free tier ~500 lượt/ngày) — xem isQuotaGeminiError.
-const GEMINI_MODEL = "gemini-3.8-flash";
-const GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite";
+// Điều phối AI: ưu tiên endpoint dùng chung phía máy chủ (/api/ai, key nằm
+// trong biến môi trường Vercel, giới hạn 60 lượt/người/ngày). Máy chủ chưa có
+// key hoặc lỗi hạ tầng thì rơi về key cá nhân (BYOK) như cũ.
+// BYOK dùng Flash-Lite làm chính (free tier ~500 lượt/ngày), 3.8 Flash
+// (~20 lượt/ngày) để dành cuối cùng.
+const GEMINI_MODEL = "gemini-3.5-flash-lite";
+const GEMINI_FALLBACK_MODEL = "gemini-3.8-flash";
 const GEMINI_MODELS = [GEMINI_MODEL, GEMINI_FALLBACK_MODEL];
 
 type GeminiKeyConfig =
@@ -145,11 +147,150 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 2, delay = 1500): Pr
   }
 }
 
-async function callAI(params: any, keys: GeminiKeyConfig = "") {
-  const apiKey = getGeminiApiKey(keys);
-  if (!apiKey) {
-    throw new Error("Vui lòng cấu hình Gemini API Key của bạn trong phần Cài đặt.");
+// ---------- Bộ nhớ đệm kết quả phía client ----------
+// Cùng nội dung + cùng cấu hình thì trả bản đã lưu, không tốn lượt AI.
+// Không đệm yêu cầu có media/ảnh (dữ liệu lớn, có thể nhạy cảm).
+const AI_CACHE_KEY = "ankilearning:ai-cache:v1";
+const AI_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const AI_CACHE_MAX_ENTRIES = 50;
+
+const hashString = (value: string) => {
+  let hash = 5381;
+  for (let i = 0; i < value.length; i++) {
+    hash = ((hash << 5) + hash + value.charCodeAt(i)) >>> 0;
   }
+  return `${hash.toString(36)}-${value.length.toString(36)}`;
+};
+
+const payloadHasMediaClient = (params: any): boolean => {
+  const contents = normalizeContents(params.contents);
+  return Array.isArray(contents) && contents.some((content: any) =>
+    (content.parts || []).some((part: any) => part && typeof part === "object" && part.inlineData)
+  );
+};
+
+const aiCacheKeyFor = (params: any): string | null => {
+  if (payloadHasMediaClient(params)) return null;
+  try {
+    return hashString(JSON.stringify({ contents: params.contents, config: params.config || {} }));
+  } catch {
+    return null;
+  }
+};
+
+const readAiCache = (key: string): string | null => {
+  try {
+    const raw = localStorage.getItem(AI_CACHE_KEY);
+    if (!raw) return null;
+    const store = JSON.parse(raw);
+    const entry = store?.[key];
+    if (!entry || typeof entry.text !== "string") return null;
+    if (Date.now() - entry.t > AI_CACHE_TTL_MS) return null;
+    return entry.text;
+  } catch {
+    return null;
+  }
+};
+
+const writeAiCache = (key: string, text: string) => {
+  try {
+    const raw = localStorage.getItem(AI_CACHE_KEY);
+    const store = raw ? JSON.parse(raw) : {};
+    store[key] = { t: Date.now(), text };
+    const entries = Object.entries(store)
+      .filter(([, entry]: any) => entry && Date.now() - entry.t <= AI_CACHE_TTL_MS)
+      .sort((a: any, b: any) => b[1].t - a[1].t)
+      .slice(0, AI_CACHE_MAX_ENTRIES);
+    localStorage.setItem(AI_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // localStorage đầy/không dùng được thì bỏ qua đệm, không chặn tính năng.
+  }
+};
+
+// ---------- Endpoint AI dùng chung phía máy chủ ----------
+
+export type SharedAiStatus = { configured: boolean; providers: string[] };
+
+export async function getSharedAiStatus(): Promise<SharedAiStatus> {
+  try {
+    const response = await fetch("/api/ai", { method: "GET" });
+    if (!response.ok) return { configured: false, providers: [] };
+    const data = await response.json();
+    return { configured: Boolean(data?.configured), providers: Array.isArray(data?.providers) ? data.providers : [] };
+  } catch {
+    return { configured: false, providers: [] };
+  }
+}
+
+class SharedAiError extends Error {
+  code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+async function callSharedServerAI(params: any): Promise<string> {
+  let idToken = "";
+  try {
+    const { auth } = await import("../firebase");
+    idToken = (await auth.currentUser?.getIdToken()) || "";
+  } catch {
+    idToken = "";
+  }
+  if (!idToken) {
+    throw new SharedAiError("UNAUTHORIZED", "Vui lòng đăng nhập để dùng AI dùng chung.");
+  }
+
+  let response: Response;
+  try {
+    response = await fetch("/api/ai", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` },
+      body: JSON.stringify({ contents: params.contents, config: params.config || {} }),
+    });
+  } catch {
+    throw new SharedAiError("NETWORK", "Không kết nối được máy chủ AI.");
+  }
+
+  const data: any = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new SharedAiError(
+      data?.error?.code || "INTERNAL",
+      data?.error?.message || "Máy chủ AI gặp lỗi. Vui lòng thử lại sau."
+    );
+  }
+  const text = typeof data?.text === "string" ? data.text : "";
+  if (!text) throw new SharedAiError("EMPTY", "Máy chủ AI không trả nội dung.");
+  return text;
+}
+
+async function callAI(params: any, keys: GeminiKeyConfig = "") {
+  const cacheKey = aiCacheKeyFor(params);
+  if (cacheKey) {
+    const cached = readAiCache(cacheKey);
+    if (cached) return { text: () => cached };
+  }
+
+  // 1) AI dùng chung phía máy chủ.
+  try {
+    const text = await callSharedServerAI(params);
+    if (cacheKey) writeAiCache(cacheKey, text);
+    return { text: () => text };
+  } catch (error: any) {
+    const apiKey = getGeminiApiKey(keys);
+    // 2) Máy chủ chưa cấu hình/lỗi/hết lượt: có key cá nhân thì dùng tiếp,
+    //    không có thì báo đúng lỗi của máy chủ cho người dùng.
+    if (!apiKey) {
+      if (error instanceof SharedAiError && error.code === "AI_NOT_CONFIGURED") {
+        throw new Error("AI dùng chung chưa sẵn sàng. Vui lòng cấu hình Gemini API Key của bạn trong phần Cài đặt.");
+      }
+      throw error;
+    }
+    console.warn("AI dùng chung không dùng được, chuyển sang key cá nhân:", error?.code || error?.message);
+  }
+
+  const apiKey = getGeminiApiKey(keys);
 
   const ai = getGenAI(apiKey);
   let lastError: any;
@@ -166,6 +307,7 @@ async function callAI(params: any, keys: GeminiKeyConfig = "") {
 
       const rawText = (response as any).text;
       const text = typeof rawText === "function" ? rawText.call(response) : rawText || "";
+      if (cacheKey && text) writeAiCache(cacheKey, text);
       return { text: () => text };
     } catch (error: any) {
       lastError = error;
