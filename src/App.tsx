@@ -657,7 +657,7 @@ export default function App() {
             <div data-scroll-root className="smooth-scroll min-w-0 flex-1 overflow-y-auto">
               <div className="page-shell">
                 <Suspense fallback={<PageLoader />}>
-                  <AnimatedRoutes user={user} profile={profile} recentSessions={recentSessions} />
+                  <AnimatedRoutes user={user} profile={profile} recentSessions={recentSessions} onLogout={handleLogout} />
                 </Suspense>
               </div>
             </div>
@@ -877,10 +877,12 @@ function AnimatedRoutes({
   user,
   profile,
   recentSessions,
+  onLogout,
 }: {
   user: User;
   profile: UserProfile | null;
   recentSessions: StudySession[];
+  onLogout: () => Promise<void>;
 }) {
   const location = useLocation();
 
@@ -900,7 +902,7 @@ function AnimatedRoutes({
           <Route path="/assessment" element={<Assessment user={user} profile={profile} />} />
           <Route path="/ai-helper" element={<AIHelper user={user} profile={profile} />} />
           <Route path="/search" element={<Search user={user} />} />
-          <Route path="/settings" element={<Settings user={user} profile={profile} />} />
+          <Route path="/settings" element={<Settings user={user} profile={profile} onLogout={onLogout} />} />
           <Route path="*" element={<Navigate to="/" />} />
         </Routes>
       </div>

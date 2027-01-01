@@ -172,6 +172,7 @@
 
   body {
     @apply bg-background text-foreground antialiased;
+    position: relative;
     overscroll-behavior-x: none;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -451,6 +452,16 @@
     box-shadow:
       0 1px 0 rgba(255, 255, 255, 0.04),
       0 22px 60px rgba(0, 0, 0, 0.34);
+  }
+
+  /* Vùng cuộn chính: overflow-y auto mà overflow-x để mặc định thì trình
+     duyệt tự tính overflow-x thành auto — nội dung rộng hơn màn hình là
+     kéo ngang được, khoá ở html/body không ăn (video iPhone 2027-01-01).
+     Khoá thẳng tại đây + touch-action chỉ cho kéo dọc. */
+  [data-scroll-root] {
+    overflow-x: hidden;
+    overscroll-behavior-x: none;
+    touch-action: pan-y;
   }
 
   .smooth-scroll {
@@ -1106,6 +1117,7 @@
     margin-inline: auto;
     width: 100%;
     max-width: 1480px;
+    min-width: 0;
     /* Extra bottom room on mobile so content clears the bottom navigation.
        (Top room is small: the topbar is in normal flow now.) */
     padding: 1.25rem 1rem calc(5.75rem + env(safe-area-inset-bottom));

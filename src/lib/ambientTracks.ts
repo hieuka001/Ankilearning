@@ -33,6 +33,26 @@ export const AMBIENT_TRACKS: AmbientTrack[] = [
     label: 'Đêm khuya',
     description: 'Drone trầm, rất nhẹ.',
   },
+  // Ba bản có giai điệu tự sáng tác cho app (scripts/generate-melodic-tracks.py):
+  // tinh thần anime rock/pop phấn chấn, không sao chép bài hát nào.
+  {
+    id: 'bay-len',
+    src: '/audio/melodic-bay-len.mp3',
+    label: 'Bay lên',
+    description: 'Giai điệu phấn chấn, nhịp trống dồn dập.',
+  },
+  {
+    id: 'binh-minh',
+    src: '/audio/melodic-binh-minh.mp3',
+    label: 'Bình minh',
+    description: 'Sáng và nhẹ, piano cùng giai điệu chính.',
+  },
+  {
+    id: 'duong-ve',
+    src: '/audio/melodic-duong-ve.mp3',
+    label: 'Đường về',
+    description: 'Ấm áp, nhịp vừa, dễ tập trung.',
+  },
 ];
 
 export const DEFAULT_AMBIENT_TRACK_ID = 'gentle';

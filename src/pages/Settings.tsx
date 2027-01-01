@@ -12,6 +12,7 @@ import {
   Key,
   Languages,
   Loader2,
+  LogOut,
   Mail,
   Moon,
   Music,
@@ -62,6 +63,7 @@ import { normalizeLanguage, SUPPORTED_LANGUAGES } from '../lib/language';
 interface SettingsProps {
   user: User | null;
   profile: UserProfile | null;
+  onLogout?: () => Promise<void>;
 }
 
 interface SettingRowProps {
@@ -171,7 +173,7 @@ function SettingRow({ icon, title, description, action }: SettingRowProps) {
   );
 }
 
-export default function Settings({ user, profile }: SettingsProps) {
+export default function Settings({ user, profile, onLogout }: SettingsProps) {
   const { settings, updateSettings } = useSettings();
   const [geminiApiKey, setGeminiApiKey] = useState(profile?.settings?.geminiApiKey || profile?.settings?.aiApiKey || '');
   const [sharedAiConfigured, setSharedAiConfigured] = useState<boolean | null>(null);
@@ -693,11 +695,23 @@ export default function Settings({ user, profile }: SettingsProps) {
                 {profileInitial}
               </div>
             )}
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <p className="truncate text-xl font-semibold text-zinc-950 dark:text-white">{savedDisplayName}</p>
               <p className="truncate text-sm text-zinc-500 dark:text-zinc-400">{profile?.email || user?.email}</p>
             </div>
           </div>
+
+          {onLogout && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => { void onLogout(); }}
+              className="mt-5 h-11 w-full border-red-200 text-red-600 hover:bg-red-50 hover:text-red-700 dark:border-red-500/30 dark:text-red-400 dark:hover:bg-red-500/10"
+            >
+              <LogOut className="h-4 w-4" />
+              Đăng xuất
+            </Button>
+          )}
 
           <div className="mt-6 rounded-lg border border-zinc-200 bg-zinc-50/80 p-4 dark:border-white/10 dark:bg-white/[0.04]">
             <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
@@ -903,7 +917,7 @@ export default function Settings({ user, profile }: SettingsProps) {
             <SettingRow
               icon={<Music className="h-4 w-4" />}
               title="Nhạc nền tập trung"
-              description="Ba bản nhạc nền tự tạo, phát lặp liền mạch; file chỉ được tải về khi bạn bật tính năng này."
+              description="Nhạc đệm êm dịu và ba bản có giai điệu tự sáng tác, phát lặp liền mạch; file chỉ được tải về khi bạn bật tính năng này."
               action={<Switch checked={settings.backgroundMusic} onCheckedChange={handleBackgroundMusicChange} />}
             />
             {settings.backgroundMusic && (

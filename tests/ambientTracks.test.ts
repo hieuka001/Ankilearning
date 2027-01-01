@@ -8,10 +8,10 @@ import {
 } from '../src/lib/ambientTracks';
 
 describe('ambientTracks', () => {
-  it('has three distinct tracks with unique ids and audio sources', () => {
-    assert.equal(AMBIENT_TRACKS.length, 3);
+  it('has six distinct tracks with unique ids and audio sources', () => {
+    assert.equal(AMBIENT_TRACKS.length, 6);
     const ids = AMBIENT_TRACKS.map((track) => track.id);
-    assert.equal(new Set(ids).size, 3);
+    assert.equal(new Set(ids).size, 6);
     for (const track of AMBIENT_TRACKS) {
       assert.ok(track.src.startsWith('/audio/'), track.src);
       assert.ok(track.src.endsWith('.mp3'), track.src);

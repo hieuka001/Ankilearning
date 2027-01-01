@@ -49,13 +49,21 @@ export default function BackgroundMusic() {
     const audio = audioRef.current;
     if (!audio || audio.paused) return;
 
+    // iOS Safari KHÔNG cho chỉnh audio.volume bằng code (gán vào bị bỏ qua,
+    // volume luôn = 1) nên fade cũ chờ volume về 0 thì không bao giờ tới
+    // ngưỡng pause — nhạc cứ phát dù đã tắt (báo lỗi 2027-01-01). Đếm bước
+    // theo thời gian rồi pause dứt khoát sau ~0,32s bất kể volume đọc được.
+    let steps = 0;
     fadeIntervalRef.current = window.setInterval(() => {
+      steps += 1;
       audio.volume = Math.max(0, audio.volume - 0.055);
-      if (audio.volume <= 0.01) {
+      if (steps >= 8 || audio.volume <= 0.01) {
         clearFade();
-        audio.pause();
-        audio.currentTime = 0;
-        audio.volume = 0;
+        if (!shouldPlayRef.current) {
+          audio.pause();
+          audio.currentTime = 0;
+          audio.volume = 0;
+        }
       }
     }, 40);
   }, [clearFade]);
