@@ -397,14 +397,12 @@ export default function App() {
       //      nothing on screen, then an "Input dispatching timed out"
       //      ANR). Shell 1.0.6 made the command async; the timeout stays
       //      so a wedged shell can never trap the button again.
-      //   2. The `ankilearning://desktop-auth` scheme. Unlike the HTTPS
-      //      trigger below, a custom scheme cannot be served by the
-      //      service worker or the SPA fallback; shell 1.0.6+ intercepts
-      //      it in its navigation handler (older shells route it as a
-      //      deep link) and opens the sign-in page in the system browser.
-      //   3. The `/__desktop_auth` HTTPS navigation the shell intercepts
-      //      — the original trigger, kept as the last resort for shells
-      //      too old to have the IPC command. The user signs in in the
+      //   2. The `/__desktop_auth` HTTPS navigation the shell intercepts
+      //      — the original trigger, kept as the fallback for shells
+      //      too old to have the IPC command. (A custom-scheme trigger
+      //      was tried in 1.0.6 and removed: on a real Android phone the
+      //      WebView error-paged it with ERR_UNKNOWN_URL_SCHEME instead
+      //      of routing it to the shell.) The user signs in in the
       //      browser, and the resulting Google ID token deep-links back
       //      into this window (consumed by the `#glink=` effect above).
       const internals = (
@@ -428,17 +426,15 @@ export default function App() {
           // Shell without the command (pre-1.0.5), a bridge hiccup, or
           // the timeout above — fall through to the scheme trigger.
         }
-        window.location.assign('ankilearning://desktop-auth');
-        // If the scheme was ignored as well, this page is still in front
-        // a moment later and the HTTPS trigger gets its turn. When the
-        // scheme works, the system browser covers the app first and the
-        // page is hidden before the timer fires, so the sign-in page is
-        // never opened twice.
-        setTimeout(() => {
-          if (document.visibilityState === 'visible') {
-            window.location.assign('/__desktop_auth');
-          }
-        }, 1500);
+        // Fallback: the HTTPS trigger the shell intercepts in its
+        // navigation handler. NEVER navigate the main frame to the
+        // ankilearning:// scheme here: on the user's Android phone
+        // (2027-01-01) the WebView did not route that scheme through
+        // the navigation handler or the deep-link intent — it replaced
+        // the app with a net::ERR_UNKNOWN_URL_SCHEME error page, which
+        // also killed any later fallback timer. The HTTPS trigger is
+        // intercepted deterministically and cannot error-page.
+        window.location.assign('/__desktop_auth');
         return;
       }
       window.location.assign('/__desktop_auth');

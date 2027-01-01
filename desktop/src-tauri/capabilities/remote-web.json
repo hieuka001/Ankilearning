@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "description": "Allow the live web app (remote origin shown in the shell) to invoke only the sign-in command",
+  "identifier": "remote-web",
+  "windows": ["main"],
+  "remote": {
+    "urls": ["https://learning-with-trunghieu.vercel.app/*"]
+  },
+  "permissions": ["allow-start-google-signin"]
+}
