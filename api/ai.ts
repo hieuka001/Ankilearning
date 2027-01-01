@@ -12,7 +12,7 @@ import {
   configuredProviderNames,
   verifyFirebaseIdToken,
   type AiEnv,
-} from "./_aiCore";
+} from "./_aiCore.js";
 
 export const maxDuration = 60;
 
