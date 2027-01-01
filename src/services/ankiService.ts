@@ -542,6 +542,10 @@ async function openBestCollectionDatabase(contents: JSZip, SQL: any) {
     }
   }
 
+  if (legacyDb) {
+    return { db: legacyDb, legacyDb: undefined };
+  }
+
   if (fallbackDb) {
     fallbackDb.close();
     const candidateNames = candidates.map((candidate) => candidate.name).join(', ');
