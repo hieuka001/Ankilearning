@@ -13,7 +13,6 @@ import { Button } from '@/components/ui/button';
 import { useGestureSwipe } from './useGestureSwipe';
 import { clozeToPlainText, parseClozeText, renderClozeBack, renderClozeFront } from './cloze';
 import AudioButton from '../components/AudioButton';
-import { resolveChineseVocabContent } from '../lib/chineseCardLayout';
 
 interface RatingPreview {
   rating: SchedulerRating;
@@ -252,14 +251,7 @@ function contentForSide(card: Flashcard, isFlipped: boolean) {
 
   const isBackSide = isFlipped;
   const rawContent = isBackSide ? card.back : card.front;
-  const resolved = resolveChineseVocabContent(
-    card.noteType,
-    card.extraFields,
-    card.front,
-    card.back,
-    isBackSide,
-  );
-  const content = resolved || rawContent;
+  const content = rawContent;
   if (card.type !== 'cloze') return content;
   return isFlipped
     ? content.replace(/\{\{c\d+::(.*?)\}\}/g, '<mark>$1</mark>')
@@ -507,7 +499,7 @@ export const ReviewCard = memo(function ReviewCard({
                   </div>
 
                   <div
-                    className="review-card-scroll review-card-html flex-1 overflow-y-auto overflow-x-hidden px-5 py-5 text-center chinese-review"
+                    className="review-card-scroll review-card-html flex-1 overflow-y-auto overflow-x-hidden px-5 py-5 text-center"
                     onClick={handleHtmlClick}
                   >
                     <ReviewImage src={sideFlipped ? (hasFlipped ? card.backImageUrl : undefined) : card.imageUrl} alt={contentLabel} onZoom={setZoomImage} tabIndex={visible ? 0 : -1} />

@@ -1,6 +1,6 @@
 import { Component, useEffect, useRef, useState, lazy, Suspense, type ErrorInfo, type ReactNode } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate, Link, useLocation } from 'react-router-dom';
-import { getRedirectResult, onAuthStateChanged, signInWithCredential, signInWithPopup, signInWithRedirect, GoogleAuthProvider, signOut, User } from 'firebase/auth';
+import { getRedirectResult, onAuthStateChanged, signInWithCredential, signInWithRedirect, GoogleAuthProvider, signOut, User } from 'firebase/auth';
 import { collection, doc, getDoc, limit, onSnapshot, orderBy, query, setDoc } from 'firebase/firestore';
 import { auth, db } from './firebase';
 import { StudySession, UserProfile } from './types';
@@ -26,10 +26,8 @@ import {
   X,
 } from 'lucide-react';
 import { SettingsProvider } from './contexts/SettingsContext';
-import BackgroundMusic from './components/BackgroundMusic';
 import Logo from './components/Logo';
 import ScrollManager, { scrollMainContentToTop } from './components/ScrollManager';
-import NotificationCenter from './components/NotificationCenter';
 import { BADGES, getXpProgress, type BadgeUnlock } from './lib/gamification';
 import { useServiceWorkerUpdate } from './lib/swUpdate';
 import { isDesktopShell, isIosSafari, markShellFromUrl } from './lib/isDesktop';
@@ -55,6 +53,8 @@ const BADGE_UNLOCKED_EVENT = 'ankilearning:badge';
 
 type ProfileWithProgress = UserProfile & { xp?: number; level?: number };
 
+const BackgroundMusic = lazy(() => import('./components/BackgroundMusic'));
+const NotificationCenter = lazy(() => import('./components/NotificationCenter'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const Decks = lazy(() => import('./pages/Decks'));
 const Study = lazy(() => import('./pages/Study'));
@@ -457,28 +457,14 @@ export default function App() {
       return;
     }
 
+    // Regular web: full-page redirect, no popup window. The popup's
+    // /__/auth/handler window sat blank for a long time on the user's
+    // laptop (reported 2027-01-01); redirect goes straight to Google
+    // and back in the same tab. Errors surface via getRedirectResult
+    // on the next app start (AUTH_REDIRECT_FLAG above).
     try {
-      await signInWithPopup(auth, provider);
-      toast.success('Đăng nhập thành công.');
+      await startRedirectLogin();
     } catch (error) {
-      const code = (error as { code?: string } | null)?.code ?? '';
-      if (code === 'auth/popup-blocked' || code === 'auth/cancelled-popup-request') {
-        // The browser/webview refused to open the popup — fall back to the
-        // full-page redirect flow instead of dead-ending the user.
-        try {
-          await startRedirectLogin();
-          return;
-        } catch (redirectError) {
-          console.error(redirectError);
-          toast.error('Đăng nhập thất bại.');
-          return;
-        }
-      }
-      if (code === 'auth/popup-closed-by-user') {
-        // The user closed the account chooser themselves — not an error,
-        // and definitely not a reason to yank them into a redirect.
-        return;
-      }
       console.error(error);
       toast.error('Đăng nhập thất bại.');
     }
@@ -550,7 +536,7 @@ export default function App() {
 
   return (
     <SettingsProvider initialTheme={profile?.settings?.theme}>
-      <BackgroundMusic />
+      <Suspense fallback={null}><BackgroundMusic /></Suspense>
       <Router>
         <ScrollManager />
         <div className="app-shell font-sans text-foreground">
@@ -665,7 +651,7 @@ export default function App() {
                 </button>
                 <TopbarHeading />
               </div>
-              <NotificationCenter user={user} profile={profile} />
+              <Suspense fallback={null}><NotificationCenter user={user} profile={profile} /></Suspense>
             </header>
 
             <div data-scroll-root className="smooth-scroll min-w-0 flex-1 overflow-y-auto">

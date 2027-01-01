@@ -184,7 +184,7 @@ export default function Decks({ user }: DecksProps) {
           authorName: user.displayName || 'Người dùng',
           name: ankiDeck.name,
           description: `Nhập từ Anki (${ankiDeck.cards.length} thẻ)`,
-          category: "Tiếng Trung",
+          category: "Chung",
           cardCount: ankiDeck.cards.length,
           createdAt: new Date().toISOString(),
           isPublic: false

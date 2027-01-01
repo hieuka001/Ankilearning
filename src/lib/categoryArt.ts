@@ -22,7 +22,6 @@
 
 const ART = {
   medical: '/img/cat-y-khoa.webp',
-  chinese: '/img/cat-tieng-trung.webp',
   programming: '/img/cat-lap-trinh.webp',
   science: '/img/cat-khoa-hoc.webp',
   business: '/img/cat-kinh-doanh.webp',
@@ -57,11 +56,6 @@ export function getCategoryArt(category?: string | null): string {
   // Y khoa / y tế
   if (includesAny(text, ['y khoa', 'y te', 'duoc', 'lam sang', 'y hoc', 'dieu duong'])) {
     return ART.medical;
-  }
-
-  // Tiếng Trung
-  if (includesAny(text, ['tieng trung', 'trung quoc', 'hsk', 'chinese'])) {
-    return ART.chinese;
   }
 
   // Lập trình / công nghệ
@@ -116,7 +110,6 @@ export interface CategoryPreset {
 export const CATEGORY_PRESETS: CategoryPreset[] = [
   'Y khoa',
   'Tiếng Anh',
-  'Tiếng Trung',
   'Lập trình',
   'Khoa học',
   'Kinh doanh',

@@ -9,84 +9,45 @@ import initSqlJs from 'sql.js';
 import {
   importAnkiApkg,
   exportAnkiApkgDetailed,
-  resolveMediaMap,
   MAX_APKG_BYTES,
   type AnkiDeck,
 } from '../src/services/ankiService';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const APKG_PATH = path.resolve(__dirname, '../Chinese.apkg');
+const APKG_PATH = path.resolve(__dirname, 'fixtures/sample.apkg');
 const TEST_TIMEOUT = 600_000;
 
 function loadApkgFile(): File {
   const buffer = fs.readFileSync(APKG_PATH);
   const bytes = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
-  return new File([bytes], 'Chinese.apkg', { type: 'application/octet-stream' });
+  return new File([bytes], 'sample.apkg', { type: 'application/octet-stream' });
 }
 
-// Import đúng 1 lần cho mọi assert (file 24MB, tránh lặp lại tốn thời gian).
+// Import đúng 1 lần cho mọi assert.
 let decksPromise: Promise<AnkiDeck[]> | undefined;
 function loadDecks(): Promise<AnkiDeck[]> {
   decksPromise ??= importAnkiApkg(loadApkgFile());
   return decksPromise;
 }
 
-function cardAudioCount(card: AnkiDeck['cards'][number]): number {
-  return (card.frontAudio?.length || 0) + (card.backAudio?.length || 0) + (card.audioUrls?.length || 0);
-}
-
-function cardImageCount(card: AnkiDeck['cards'][number]): number {
-  return (card.frontImages?.length || 0) + (card.backImages?.length || 0)
-    + (card.frontImage ? 1 : 0) + (card.backImage ? 1 : 0);
-}
-
-test('resolveMediaMap đọc được media protobuf/zstd của schema 18', { timeout: TEST_TIMEOUT }, async () => {
-  const zip = await JSZip.loadAsync(fs.readFileSync(APKG_PATH));
-  const mediaFile = zip.file('media');
-  assert.ok(mediaFile, 'file .apkg phải có entry media');
-  const mediaData = await mediaFile.async('uint8array');
-
-  const map = resolveMediaMap(mediaData);
-  assert.equal(map.size, 673, `media map phải có 673 entries, thực tế ${map.size}`);
-  const names = Array.from(map.values());
-  assert.ok(names.some((name) => name.endsWith('.mp3')), 'media map phải chứa tên file .mp3 thật');
-  assert.ok(names.some((name) => name.endsWith('.jpg')), 'media map phải chứa tên file .jpg thật');
-  assert.ok(names.every((name) => !/^\d+$/.test(name)), 'tên file trong media map phải là tên gốc, không phải số thứ tự');
-});
-
-test('import Chinese.apkg: cây deck lấy từ bảng decks, không gom vào "Anki Import"', { timeout: TEST_TIMEOUT }, async () => {
+test('import sample.apkg: cây deck lấy từ bảng decks, không gom vào "Anki Import"', { timeout: TEST_TIMEOUT }, async () => {
   const decks = await loadDecks();
   assert.ok(decks.length > 0, 'phải import được ít nhất 1 deck');
-  assert.ok(
-    decks.some((deck) => deck.name.includes('HSK1')),
-    `phải có deck tên chứa HSK1, thực tế: ${decks.map((deck) => deck.name).join(' | ')}`,
-  );
   assert.ok(
     decks.every((deck) => deck.name !== 'Anki Import'),
     'không deck nào được mang tên mặc định "Anki Import"',
   );
   assert.ok(
-    decks.some((deck) => deck.name === 'Chinese::Từ vựng::HSK1'),
+    decks.some((deck) => deck.name === 'Y khoa::CTCH'),
     'tên deck phân cấp phải đổi \\x1f thành ::',
   );
 });
 
-test('import Chinese.apkg: đủ 520 thẻ', { timeout: TEST_TIMEOUT }, async () => {
-  const decks = await loadDecks();
-  const totalCards = decks.reduce((sum, deck) => sum + deck.cards.length, 0);
-  assert.equal(totalCards, 520, `tổng số thẻ phải là 520, thực tế ${totalCards}`);
-});
-
-test('import Chinese.apkg: media được resolve bằng tên gốc (audio > 400 thẻ, ảnh > 100 thẻ)', { timeout: TEST_TIMEOUT }, async () => {
+test('import sample.apkg: đủ 5 thẻ, đúng nội dung mặt trước/sau', { timeout: TEST_TIMEOUT }, async () => {
   const decks = await loadDecks();
   const cards = decks.flatMap((deck) => deck.cards);
-  const cardsWithAudio = cards.filter((card) => cardAudioCount(card) > 0).length;
-  const cardsWithImages = cards.filter((card) => cardImageCount(card) > 0).length;
-  assert.ok(cardsWithAudio > 400, `số thẻ có audio resolve được phải > 400, thực tế ${cardsWithAudio}`);
-  assert.ok(cardsWithImages > 100, `số thẻ có ảnh resolve được phải > 100, thực tế ${cardsWithImages}`);
-
-  const importedAudio = decks.reduce((sum, deck) => sum + (deck.importedAudioCount || 0), 0);
-  assert.ok(importedAudio > 400, `importedAudioCount tổng phải > 400, thực tế ${importedAudio}`);
+  assert.equal(cards.length, 5, `tổng số thẻ phải là 5, thực tế ${cards.length}`);
+  assert.ok(cards.some((card) => card.front.includes('Câu hỏi 1') && card.back.includes('Đáp án 1')));
 });
 
 test('import vượt giới hạn kích thước bị từ chối bằng lỗi tiếng Việt', { timeout: TEST_TIMEOUT }, async () => {

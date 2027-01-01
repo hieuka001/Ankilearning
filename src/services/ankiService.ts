@@ -1,11 +1,6 @@
 import JSZip from 'jszip';
 import initSqlJs from 'sql.js';
 import { decompress } from 'fzstd';
-import {
-  formatChineseVocabBack,
-  formatChineseVocabFront,
-  isChineseVocabNoteType,
-} from '../lib/chineseCardLayout';
 import { clozeToPlainText } from '../review/cloze';
 
 const DEFAULT_INLINE_MAX_BYTES = 256 * 1024;
@@ -860,13 +855,6 @@ function buildExtraFields(fieldNames: string[], fieldValues: string[]): Record<s
   return Object.keys(extra).length > 0 ? extra : undefined;
 }
 
-function buildChineseVocabCard(fieldMap: Record<string, string>) {
-  return {
-    front: formatChineseVocabFront(fieldMap),
-    back: formatChineseVocabBack(fieldMap),
-  };
-}
-
 function combineBackFields(fieldValues: string[], fieldNames: string[]): string {
   if (fieldValues.length <= 2) return fieldValues[1] || '';
   const parts = fieldValues.slice(1).filter((value) => value.trim());
@@ -1092,16 +1080,11 @@ export async function importAnkiApkg(file: File, options: AnkiImportOptions = {}
 
     const fieldMap = buildFieldMap(fieldNames, fieldValues);
     const template = getTemplate(model, templateOrd);
-    const useChineseLayout = isChineseVocabNoteType(model.name);
 
     let frontRaw: string;
     let backRaw: string;
 
-    if (useChineseLayout) {
-      const chineseCard = buildChineseVocabCard(fieldMap);
-      frontRaw = chineseCard.front;
-      backRaw = chineseCard.back;
-    } else if (models.size > 0) {
+    if (models.size > 0) {
       frontRaw = renderAnkiTemplate(template.qfmt, fieldMap);
       backRaw = renderAnkiTemplate(template.afmt, fieldMap, frontRaw);
     } else if (fieldValues.length > 2) {
@@ -1117,9 +1100,8 @@ export async function importAnkiApkg(file: File, options: AnkiImportOptions = {}
     const frontProcessed = await processAnkiField(frontRaw, contents, mediaLookup, mediaCache, options);
     const backProcessed = await processAnkiField(backRaw, contents, mediaLookup, mediaCache, options);
 
-    // Media có thể nằm trong trường thô của note nhưng bị template/layout bỏ
-    // qua khi render (ví dụ: trường "Ảnh" của notetype Chinese (Vocab) chỉ
-    // chứa thẻ <img> nên bị formatChineseVocabBack loại khỏi mặt sau). Quét bổ
+    // Media có thể nằm trong trường thô của note nhưng bị template bỏ
+    // qua khi render. Quét bổ
     // sung từ chính các trường gốc để không mất media: audio/ảnh thừa được gắn
     // vào mặt sau (mặt thông tin) của thẻ.
     const renderedAudioRefs = new Set([...frontProcessed.audioRefs, ...backProcessed.audioRefs]);

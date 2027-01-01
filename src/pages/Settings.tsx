@@ -849,7 +849,7 @@ export default function Settings({ user, profile }: SettingsProps) {
             <SettingRow
               icon={<Languages className="h-4 w-4" />}
               title="Ngôn ngữ học tập"
-              description="Dùng cho ghi âm, phát âm văn bản và trải nghiệm học. Hỗ trợ thêm tiếng Trung."
+              description="Dùng cho ghi âm, phát âm văn bản và trải nghiệm học."
               action={
                 <select
                   value={currentLanguage}
