@@ -149,6 +149,8 @@ export interface AnkiImportOptions {
   imageCompressor?: AnkiImageCompressor;
   /** Báo mỗi ảnh được nén ngay lúc đọc media (để đếm cho bản tóm tắt). */
   onImageCompressed?: () => void;
+  /** Tiến trình đọc thẻ: đã xử lý / tổng số dòng thẻ trong tệp. */
+  onProgress?: (processedCards: number, totalCards: number) => void;
 }
 
 interface AnkiFieldDef {
@@ -1479,7 +1481,13 @@ export async function importAnkiApkg(file: File, options: AnkiImportOptions = {}
     },
   };
 
+  const totalRows = (res[0].values as unknown[][]).length;
+  let processedRows = 0;
   for (const row of res[0].values as unknown[][]) {
+    processedRows += 1;
+    if (processedRows % 25 === 0 || processedRows === totalRows) {
+      options.onProgress?.(processedRows, totalRows);
+    }
     const noteId = String(row[0]);
     const fieldValues = String(row[1] || '').split('\x1f');
     const tags = row[2] ? String(row[2]).trim().split(/\s+/).filter(Boolean) : [];

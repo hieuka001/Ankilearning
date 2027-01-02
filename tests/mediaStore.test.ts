@@ -120,3 +120,39 @@ test('import with onMedia: Destination media externalized to hash refs, card doc
   }
   assert.ok(storedHashes.size >= 6, 'audio gốc được lưu theo hash');
 });
+
+test('media queue: 2000 files enqueue fast, dedupe by hash, bounded concurrency', async () => {
+  const { queueMediaByHash, runWithConcurrency, chunkArray, MEDIA_UPLOAD_CONCURRENCY } =
+    await import('../src/lib/mediaStore');
+  const started = Date.now();
+  const refs = new Set<string>();
+  for (let i = 0; i < 2000; i += 1) {
+    const data = new Uint8Array([i & 255, (i >> 8) & 255, 42, 43]);
+    refs.add(await queueMediaByHash('test-user', data, 'audio/mpeg'));
+  }
+  assert.equal(refs.size, 2000);
+  // Enqueue must not wait on network: 2000 files well under the old
+  // sequential-upload time (which needed >=3 round trips per file).
+  assert.ok(Date.now() - started < 5000, 'xếp hàng 2000 file phải nhanh');
+  // Re-import same content -> same ref, no second queue entry.
+  const again = await queueMediaByHash('test-user', new Uint8Array([0, 0, 42, 43]), 'audio/mpeg');
+  assert.ok(refs.has(again));
+
+  // Existence checks are batched 30 hashes per query.
+  assert.equal(chunkArray(Array.from({ length: 3114 }), 30).length, 104);
+
+  // Upload lanes never exceed the concurrency bound, all items processed.
+  let active = 0;
+  let maxActive = 0;
+  let processed = 0;
+  await runWithConcurrency(Array.from({ length: 500 }), MEDIA_UPLOAD_CONCURRENCY, async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    active -= 1;
+    processed += 1;
+  });
+  assert.equal(processed, 500);
+  assert.ok(maxActive <= MEDIA_UPLOAD_CONCURRENCY, `song song tối đa ${MEDIA_UPLOAD_CONCURRENCY}`);
+  assert.ok(maxActive > 1, 'phải chạy song song thật, không tuần tự');
+});

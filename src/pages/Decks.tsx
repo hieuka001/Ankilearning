@@ -38,7 +38,7 @@ import {
 } from '../lib/deckAnalytics';
 import { getCategoryArt } from '../lib/categoryArt';
 import { resolveCoverImage } from '../lib/coverImage';
-import { addDoc } from 'firebase/firestore';
+import { addDoc, doc, updateDoc, writeBatch } from 'firebase/firestore';
 import { useRef } from 'react';
 
 interface DecksProps {
@@ -175,48 +175,86 @@ export default function Decks({ user }: DecksProps) {
       // ankiService (JSZip + sql.js) and the media uploader are only needed
       // for this handler — load them on demand instead of with the page.
       const { importAnkiApkg } = await import('../services/ankiService');
-      const { storeMediaByHash } = await import('../lib/mediaStore');
+      const { queueMediaByHash, getMediaSyncProgress } = await import('../lib/mediaStore');
+      let lastProgressAt = 0;
       const ankiDecks = await importAnkiApkg(file, {
-        // Media-by-hash: mọi audio/ảnh lưu một lần theo SHA-256, thẻ chỉ
-        // giữ tham chiếu media:// — hết trần 900KB, giữ chất lượng gốc.
+        // Media-by-hash nền: chỉ băm + xếp hàng bền vững rồi trả tham chiếu
+        // ngay — thẻ ghi trước, audio/ảnh đồng bộ song song ở nền với thanh
+        // tiến trình (trước đây chờ tuần tự từng file nên bộ Destination
+        // 3.114 file treo >10 phút trên 4G).
         onMedia: async (_filename, data, mimeType) => {
           try {
-            return await storeMediaByHash(user.uid, data, mimeType);
+            return await queueMediaByHash(user.uid, data, mimeType);
           } catch (error) {
-            console.warn('Không thể lưu media theo hash:', _filename, error);
+            console.warn('Không thể xếp hàng media theo hash:', _filename, error);
             return undefined;
           }
         },
+        onProgress: (processed, total) => {
+          const now = Date.now();
+          if (now - lastProgressAt < 500 && processed < total) return;
+          lastProgressAt = now;
+          toast.loading(
+            `Đang đọc tệp Anki: ${processed}/${total} thẻ (${Math.round((processed / total) * 100)}%)...`,
+            { id: toastId },
+          );
+        },
       });
-      const totalDuplicates = ankiDecks.reduce((sum, deck) => sum + (deck.duplicatesSkipped || 0), 0);
       const importWarnings = Array.from(new Set(ankiDecks.flatMap((deck) => deck.warnings || [])));
       const importableDecks = ankiDecks.filter((deck) => deck.cards.length > 0);
 
       if (importableDecks.length === 0) {
-        toast.error(
-          totalDuplicates > 0
-            ? `Không nhập thêm được thẻ nào: toàn bộ thẻ trong tệp đều bị trùng (đã bỏ qua ${totalDuplicates} thẻ trùng).`
-            : "Không tìm thấy thẻ hợp lệ nào trong tệp Anki.",
-          { id: toastId }
-        );
+        toast.error("Không tìm thấy thẻ hợp lệ nào trong tệp Anki.", { id: toastId });
         if (importWarnings.length > 0) {
           toast.warning(importWarnings.join('\n'), { duration: 8000 });
         }
         return;
       }
 
+      // Nhập lại cùng bộ: dùng lại bộ trùng tên và bỏ thẻ đã có theo noteId,
+      // không nhân đôi bộ/thẻ; media trùng hash cũng không tải lại.
+      const existingDecksSnap = await getDocs(
+        query(collection(db, 'decks'), where('ownerId', '==', user.uid)),
+      );
+      const existingByName = new Map(
+        existingDecksSnap.docs.map((d) => [String(d.data().name || ''), d]),
+      );
+
       let importedCardTotal = 0;
+      let duplicateCardTotal = 0;
       let mediaStrippedCardCount = 0;
       for (const ankiDeck of importableDecks) {
-        const deckRef = await addDoc(collection(db, 'decks'), {
-          ownerId: user.uid,
-          authorName: user.displayName || 'Người dùng',
-          name: ankiDeck.name,
-          description: `Nhập từ Anki (${ankiDeck.cards.length} thẻ)`,
-          category: "Chung",
-          cardCount: ankiDeck.cards.length,
-          createdAt: new Date().toISOString(),
-          isPublic: false
+        const existingDeck = existingByName.get(ankiDeck.name);
+        let deckId: string;
+        let existingNoteIds = new Set<string>();
+        let existingCardCount = 0;
+        if (existingDeck) {
+          deckId = existingDeck.id;
+          const cardsSnap = await getDocs(collection(db, `decks/${deckId}/cards`));
+          existingCardCount = cardsSnap.size;
+          existingNoteIds = new Set(
+            cardsSnap.docs.map((d) => String(d.data().noteId || '')).filter(Boolean),
+          );
+        } else {
+          const deckRef = await addDoc(collection(db, 'decks'), {
+            ownerId: user.uid,
+            authorName: user.displayName || 'Người dùng',
+            name: ankiDeck.name,
+            description: `Nhập từ Anki (${ankiDeck.cards.length} thẻ)`,
+            category: "Chung",
+            cardCount: ankiDeck.cards.length,
+            createdAt: new Date().toISOString(),
+            isPublic: false
+          });
+          deckId = deckRef.id;
+        }
+
+        const newCards = ankiDeck.cards.filter((card) => {
+          if (card.noteId && existingNoteIds.has(card.noteId)) {
+            duplicateCardTotal += 1;
+            return false;
+          }
+          return true;
         });
 
         const buildCardPayload = (card: typeof ankiDeck.cards[number], stripMedia = false) => {
@@ -224,12 +262,11 @@ export default function Decks({ user }: DecksProps) {
             .replace(/<img\b[^>]*>/gi, '<span>Ảnh đã bỏ qua do quá lớn</span>')
             .replace(/data:(?:image|audio)\/[^"'\s)]+/g, '');
           return {
-            deckId: deckRef.id,
+            deckId,
             ownerId: user.uid,
             front: stripMedia ? stripDataMedia(card.front) : card.front,
             back: stripMedia ? stripDataMedia(card.back) : card.back,
             type: card.type || 'basic',
-            // Contract fields for note types (cloze/reversed) — only when present.
             ...(card.cardType ? { cardType: card.cardType } : {}),
             ...(card.clozeText ? { clozeText: card.clozeText } : {}),
             ...(typeof card.clozeIndex === 'number' ? { clozeIndex: card.clozeIndex } : {}),
@@ -246,54 +283,61 @@ export default function Decks({ user }: DecksProps) {
             ...(card.hint ? { hint: card.hint } : {}),
             audioUrls: stripMedia ? [] : (card.audioUrls || []),
             tags: card.tags || [],
-            // Giữ tiến độ học từ Anki (nếu có) thay vì đặt lại mọi thẻ thành thẻ mới.
             ...(card.schedule ?? createInitialCardSchedule()),
             createdAt: new Date().toISOString()
           };
         };
 
-        const cardResults = await Promise.all(ankiDeck.cards.map(async (card) => {
+        // Ghi thẻ theo lô 400/lượt thay vì 1.121 lượt riêng lẻ.
+        toast.loading(`Đang ghi ${newCards.length} thẻ vào bộ "${ankiDeck.name}"...`, { id: toastId });
+        for (let start = 0; start < newCards.length; start += 400) {
+          const slice = newCards.slice(start, start + 400);
           try {
-            await addDoc(collection(db, `decks/${deckRef.id}/cards`), buildCardPayload(card));
-            return true;
-          } catch (error: any) {
-            // Lớp bảo vệ cuối: thẻ nào vẫn vượt giới hạn dung lượng document
-            // thì nhập lại bản đã bỏ media thay vì làm hỏng cả lần nhập.
-            const message = String(error?.message || '');
-            if (!/exceeds the maximum allowed size|too large|1048576/i.test(message)) throw error;
-            await addDoc(collection(db, `decks/${deckRef.id}/cards`), buildCardPayload(card, true));
-            mediaStrippedCardCount += 1;
-            return true;
+            const batch = writeBatch(db);
+            slice.forEach((card) => {
+              batch.set(doc(collection(db, `decks/${deckId}/cards`)), buildCardPayload(card));
+            });
+            await batch.commit();
+            importedCardTotal += slice.length;
+          } catch {
+            // Lô lỗi (thường do một thẻ quá khổ): ghi lẻ từng thẻ, thẻ quá
+            // khổ nhập bản bỏ media thay vì hỏng cả lần nhập.
+            for (const card of slice) {
+              try {
+                await addDoc(collection(db, `decks/${deckId}/cards`), buildCardPayload(card));
+              } catch (error: any) {
+                const message = String(error?.message || '');
+                if (!/exceeds the maximum allowed size|too large|1048576/i.test(message)) throw error;
+                await addDoc(collection(db, `decks/${deckId}/cards`), buildCardPayload(card, true));
+                mediaStrippedCardCount += 1;
+              }
+              importedCardTotal += 1;
+            }
           }
-        }));
-        importedCardTotal += cardResults.filter(Boolean).length;
+        }
+        if (existingDeck) {
+          await updateDoc(doc(db, 'decks', deckId), {
+            cardCount: existingCardCount + newCards.length,
+          }).catch(() => undefined);
+        }
       }
 
-      toast.success(`Đã nhập thành công ${importableDecks.length} bộ thẻ (${importedCardTotal} thẻ) từ Anki.`, { id: toastId });
+      const sync = getMediaSyncProgress();
+      toast.success(
+        importedCardTotal > 0
+          ? `Đã nhập ${importedCardTotal} thẻ — học được ngay.` +
+            (sync.pending > 0
+              ? ` Media đang đồng bộ nền (${sync.done}/${sync.total} file), xem thanh tiến trình phía trên.`
+              : '')
+          : 'Bộ thẻ đã có sẵn, không có thẻ mới nào cần nhập.',
+        { id: toastId, duration: 9000 },
+      );
       const importNotes: string[] = [];
-      if (totalDuplicates > 0) importNotes.push(`Đã bỏ qua ${totalDuplicates} thẻ trùng.`);
+      if (duplicateCardTotal > 0) importNotes.push(`Đã bỏ qua ${duplicateCardTotal} thẻ đã có từ lần nhập trước.`);
       importNotes.push(...importWarnings);
+      if (mediaStrippedCardCount > 0) importNotes.push(`${mediaStrippedCardCount} thẻ đã nhập không kèm media do quá khổ.`);
       if (importNotes.length > 0) {
         toast.info(importNotes.join('\n'), { duration: 8000 });
-      }
-      const importedAudioCount = ankiDecks.reduce((sum, deck) => sum + (deck.importedAudioCount || 0), 0);
-      const skippedAudioCount = ankiDecks.reduce((sum, deck) => sum + (deck.skippedAudioCount || 0), 0);
-      const importedImageCount = ankiDecks.reduce((sum, deck) => sum + (deck.importedImageCount || 0), 0);
-      const skippedImageCount = ankiDecks.reduce((sum, deck) => sum + (deck.skippedImageCount || 0), 0);
-      const compressedImageCount = ankiDecks.reduce((sum, deck) => sum + (deck.compressedImageCount || 0), 0);
-      const droppedImageCount = ankiDecks.reduce((sum, deck) => sum + (deck.droppedImageCount || 0), 0);
-      if (importedAudioCount > 0 || skippedAudioCount > 0 || importedImageCount > 0 || skippedImageCount > 0) {
-        const mediaNotes: string[] = [];
-        if (compressedImageCount > 0) mediaNotes.push(`${compressedImageCount} ảnh đã nén nhỏ lại`);
-        if (droppedImageCount > 0) mediaNotes.push(`${droppedImageCount} ảnh quá lớn đã bỏ qua`);
-        const otherSkipped = Math.max(0, skippedAudioCount + skippedImageCount - droppedImageCount);
-        if (otherSkipped > 0) mediaNotes.push(`${otherSkipped} file media quá lớn đã bỏ qua`);
-        if (mediaStrippedCardCount > 0) mediaNotes.push(`${mediaStrippedCardCount} thẻ đã nhập không kèm media do quá khổ`);
-        toast.info(
-          `Media Anki: ${importedAudioCount} audio, ${importedImageCount} ảnh đã đồng bộ` +
-          (mediaNotes.length > 0 ? `; ${mediaNotes.join('; ')}.` : '.'),
-          { duration: 9000 }
-        );
       }
       handleRefresh();
     } catch (error: any) {

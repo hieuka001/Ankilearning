@@ -16,7 +16,7 @@
  */
 import Dexie, { type Table } from 'dexie';
 import {
-  collection, doc, getDoc, getDocs, writeBatch,
+  collection, doc, documentId, getDoc, getDocs, query, where, writeBatch,
 } from 'firebase/firestore';
 import { auth, db } from '../firebase';
 
@@ -94,11 +94,29 @@ interface CachedMediaRecord {
   cachedAt: number;
 }
 
+export interface QueuedMediaRecord {
+  hash: string;
+  userId: string;
+  mimeType: string;
+  size: number;
+  blob: Blob;
+  state: 'pending' | 'done' | 'failed';
+  attempts: number;
+  createdAt: number;
+}
+
 class MediaCacheDB extends Dexie {
   media!: Table<CachedMediaRecord, string>;
+  queue!: Table<QueuedMediaRecord, string>;
   constructor() {
     super('ankilearning-media-cache');
     this.version(1).stores({ media: '&hash,cachedAt' });
+    // v2 (2027-01-02): hàng đợi tải media bền vững — đóng/mở lại app vẫn
+    // tiếp tục đồng bộ, không tải lại từ đầu. Bản ghi 'done' kiêm cache.
+    this.version(2).stores({
+      media: '&hash,cachedAt',
+      queue: '&hash,[userId+state],createdAt',
+    });
   }
 }
 
@@ -126,50 +144,340 @@ async function cacheBlob(hash: string, blob: Blob): Promise<string> {
   return url;
 }
 
+// ---- Hàng đợi tải media nền (sửa treo nhập Destination 2027-01-02) ----
+// Trước đây mỗi file chờ tuần tự: kiểm tra tồn tại + ghi chunks + ghi meta
+// (≥3 vòng mạng/file × 3.114 file trên 4G = >10 phút, thẻ chưa ghi được).
+// Nay: nhập chỉ băm + xếp hàng vào IndexedDB rồi trả tham chiếu ngay; thẻ
+// ghi trước, media tải nền song song 8 luồng, kiểm tra tồn tại theo lô 30,
+// chunks+meta ghi trong MỘT batch nguyên tử, lỗi thì thử lại có giãn cách,
+// đóng app mở lại tự tiếp tục từ hàng đợi đã lưu.
+
+export const MEDIA_UPLOAD_CONCURRENCY = 8;
+
+export interface MediaSyncProgress {
+  /** Tổng file của đợt đồng bộ hiện tại (chụp lúc bắt đầu đợt). */
+  total: number;
+  done: number;
+  pending: number;
+  failed: number;
+  active: boolean;
+  paused: boolean;
+  /** Thông báo lỗi tiếng Việt khi phải dừng (hạn mức/quyền/mạng). */
+  error?: string;
+  /** Ước lượng giây còn lại theo tốc độ đợt này. */
+  etaSeconds?: number;
+}
+
+let syncProgress: MediaSyncProgress = {
+  total: 0, done: 0, pending: 0, failed: 0, active: false, paused: false,
+};
+const syncListeners = new Set<(progress: MediaSyncProgress) => void>();
+let lastEmitAt = 0;
+
+function emitSyncProgress(force = false) {
+  const now = Date.now();
+  if (!force && now - lastEmitAt < 250) return;
+  lastEmitAt = now;
+  const snapshot = { ...syncProgress };
+  syncListeners.forEach((listener) => listener(snapshot));
+}
+
+export function subscribeMediaSync(
+  listener: (progress: MediaSyncProgress) => void,
+): () => void {
+  syncListeners.add(listener);
+  listener({ ...syncProgress });
+  return () => syncListeners.delete(listener);
+}
+
+export function getMediaSyncProgress(): MediaSyncProgress {
+  return { ...syncProgress };
+}
+
+/** Run async workers over items with bounded concurrency. Pure/testable. */
+export async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<void>,
+): Promise<void> {
+  let next = 0;
+  const lanes = Array.from(
+    { length: Math.max(1, Math.min(concurrency, items.length)) },
+    async () => {
+      while (next < items.length) {
+        const index = next;
+        next += 1;
+        await worker(items[index], index);
+      }
+    },
+  );
+  await Promise.all(lanes);
+}
+
+export function chunkArray<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+const knownQueuedHashes = new Set<string>();
+let processorRunning = false;
+let processorUserId: string | null = null;
+let runStartedAt = 0;
+
+function friendlySyncError(error: unknown): string {
+  const code = String((error as { code?: string })?.code || '');
+  if (code.includes('resource-exhausted')) {
+    return 'Kho lưu trữ đã chạm hạn mức miễn phí hôm nay — media còn lại sẽ tự đồng bộ tiếp khi hạn mức mở lại, thẻ vẫn học được.';
+  }
+  if (code.includes('permission-denied')) {
+    return 'Máy chủ từ chối ghi media (quyền truy cập) — bấm Tiếp tục để thử lại sau khi kiểm tra đăng nhập.';
+  }
+  return 'Mạng gián đoạn khi đồng bộ media — bấm Tiếp tục khi có mạng ổn định.';
+}
+
+function isFatalSyncError(error: unknown): boolean {
+  const code = String((error as { code?: string })?.code || '');
+  return code.includes('resource-exhausted') || code.includes('permission-denied');
+}
+
+async function uploadQueuedMedia(record: QueuedMediaRecord): Promise<void> {
+  const data = new Uint8Array(await record.blob.arrayBuffer());
+  const chunks = splitBase64Chunks(bytesToBase64(data));
+  const meta: MediaMeta = {
+    hash: record.hash,
+    mimeType: record.mimeType,
+    size: record.size,
+    chunkCount: chunks.length,
+    createdAt: new Date(record.createdAt).toISOString(),
+  };
+  // Một batch nguyên tử cho chunks + meta: meta tồn tại ⇔ media đầy đủ,
+  // và chỉ 1 vòng mạng/file thay vì 2-3 như trước.
+  for (let start = 0; start < chunks.length; start += 400) {
+    const batch = writeBatch(db);
+    chunks.slice(start, start + 400).forEach((chunk, offset) => {
+      batch.set(
+        doc(db, 'users', record.userId, 'media', record.hash, 'chunks', String(start + offset)),
+        { data: chunk },
+      );
+    });
+    if (start + 400 >= chunks.length) {
+      batch.set(doc(db, 'users', record.userId, 'media', record.hash), meta);
+    }
+    await batch.commit();
+  }
+}
+
+async function processMediaQueue(userId: string): Promise<void> {
+  const queueDb = cacheDb();
+  if (!queueDb || processorRunning) return;
+  processorRunning = true;
+  processorUserId = userId;
+  try {
+    const pendingCount = await queueDb.queue
+      .where('[userId+state]').equals([userId, 'pending']).count();
+    if (pendingCount === 0) return;
+    if (!syncProgress.active) {
+      syncProgress = {
+        total: pendingCount, done: 0, pending: pendingCount,
+        failed: 0, active: true, paused: syncProgress.paused,
+      };
+      runStartedAt = Date.now();
+    }
+    emitSyncProgress(true);
+
+    while (!syncProgress.paused) {
+      const batch = await queueDb.queue
+        .where('[userId+state]').equals([userId, 'pending'])
+        .limit(240)
+        .toArray();
+      if (batch.length === 0) break;
+
+      // Kiểm tra tồn tại theo lô 30 hash/lượt hỏi thay vì 1 lượt/file:
+      // nhập lại cùng bộ thẻ gần như không tốn vòng mạng nào cho media cũ.
+      const existing = new Set<string>();
+      for (const hashes of chunkArray(batch.map((r) => r.hash), 30)) {
+        const snap = await getDocs(query(
+          collection(db, 'users', userId, 'media'),
+          where(documentId(), 'in', hashes),
+        ));
+        snap.docs.forEach((d) => existing.add(d.id));
+      }
+      const alreadyThere = batch.filter((r) => existing.has(r.hash));
+      if (alreadyThere.length > 0) {
+        await queueDb.queue.bulkPut(
+          alreadyThere.map((r) => ({ ...r, state: 'done' as const })),
+        );
+        syncProgress.done += alreadyThere.length;
+        syncProgress.pending = Math.max(0, syncProgress.pending - alreadyThere.length);
+        emitSyncProgress();
+      }
+
+      const missing = batch.filter((r) => !existing.has(r.hash));
+      let fatal: unknown = null;
+      await runWithConcurrency(missing, MEDIA_UPLOAD_CONCURRENCY, async (record) => {
+        if (syncProgress.paused || fatal) return;
+        let lastError: unknown = null;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            await uploadQueuedMedia(record);
+            lastError = null;
+            break;
+          } catch (error) {
+            lastError = error;
+            if (isFatalSyncError(error)) break;
+            await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt));
+          }
+        }
+        if (lastError) {
+          if (isFatalSyncError(lastError)) {
+            fatal = lastError;
+            return;
+          }
+          await queueDb.queue.update(record.hash, {
+            state: 'failed', attempts: record.attempts + 1,
+          }).catch(() => undefined);
+          syncProgress.failed += 1;
+        } else {
+          await queueDb.queue.update(record.hash, { state: 'done' }).catch(() => undefined);
+          syncProgress.done += 1;
+        }
+        syncProgress.pending = Math.max(0, syncProgress.pending - 1);
+        const elapsed = (Date.now() - runStartedAt) / 1000;
+        if (syncProgress.done > 0 && elapsed > 2) {
+          syncProgress.etaSeconds = Math.round(
+            (syncProgress.pending / syncProgress.done) * elapsed,
+          );
+        }
+        emitSyncProgress();
+      });
+      if (fatal) {
+        syncProgress.paused = true;
+        syncProgress.error = friendlySyncError(fatal);
+        emitSyncProgress(true);
+        break;
+      }
+    }
+  } catch (error) {
+    syncProgress.error = friendlySyncError(error);
+    syncProgress.paused = true;
+    emitSyncProgress(true);
+  } finally {
+    processorRunning = false;
+    const remaining = await cacheDb()?.queue
+      .where('[userId+state]').equals([userId, 'pending']).count()
+      .catch(() => 0) ?? 0;
+    syncProgress.pending = remaining;
+    if (remaining === 0 && !syncProgress.paused) {
+      syncProgress.active = false;
+      syncProgress.etaSeconds = 0;
+    }
+    emitSyncProgress(true);
+    // File mới xếp hàng trong lúc đợt này kết thúc -> chạy tiếp ngay.
+    if (remaining > 0 && !syncProgress.paused) {
+      void processMediaQueue(userId);
+    }
+  }
+}
+
+export function pauseMediaSync() {
+  syncProgress.paused = true;
+  emitSyncProgress(true);
+}
+
+export async function resumeMediaSync(userId?: string) {
+  const uid = userId || processorUserId || auth.currentUser?.uid;
+  if (!uid) return;
+  syncProgress.paused = false;
+  syncProgress.error = undefined;
+  // File lỗi mạng trước đây quay lại hàng đợi.
+  const queueDb = cacheDb();
+  if (queueDb) {
+    const failed = await queueDb.queue
+      .where('[userId+state]').equals([uid, 'failed']).toArray()
+      .catch(() => [] as QueuedMediaRecord[]);
+    if (failed.length > 0) {
+      await queueDb.queue.bulkPut(failed.map((r) => ({ ...r, state: 'pending' as const })));
+      syncProgress.pending += failed.length;
+      syncProgress.total += failed.length;
+      syncProgress.failed = 0;
+    }
+  }
+  emitSyncProgress(true);
+  void processMediaQueue(uid);
+}
+
+/** Gọi khi app mở/đăng nhập: tiếp tục hàng đợi còn dở từ phiên trước. */
+export function initMediaUploadQueue(userId: string) {
+  processorUserId = userId;
+  void (async () => {
+    const queueDb = cacheDb();
+    if (!queueDb) return;
+    const pending = await queueDb.queue
+      .where('[userId+state]').equals([userId, 'pending']).count()
+      .catch(() => 0);
+    if (pending > 0) {
+      syncProgress = {
+        total: pending, done: 0, pending, failed: 0,
+        active: true, paused: false,
+      };
+      emitSyncProgress(true);
+      void processMediaQueue(userId);
+    }
+  })();
+}
+
 /**
- * Store media bytes once per content hash; returns the `media://` ref.
- * If the hash already exists server-side, uploads nothing (dedupe).
+ * Xếp media vào hàng đợi bền vững và trả tham chiếu NGAY — không chờ mạng.
+ * Thẻ ghi được trước, media đồng bộ nền; đóng app mở lại tự tiếp tục.
  */
-export async function storeMediaByHash(
+export async function queueMediaByHash(
   userId: string,
   data: Uint8Array,
   mimeType: string,
 ): Promise<string> {
   const hash = await sha256Hex(data);
   const ref = toMediaRef(hash);
-  // Seed local cache so the importing device plays instantly.
-  await cacheBlob(hash, new Blob(
+  const knownKey = `${userId}:${hash}`;
+  if (knownQueuedHashes.has(knownKey)) return ref;
+  knownQueuedHashes.add(knownKey);
+
+  const blob = new Blob(
     [data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer],
     { type: mimeType },
-  )).catch(() => undefined);
+  );
+  if (!memoryUrls.has(hash)) memoryUrls.set(hash, URL.createObjectURL(blob));
 
-  const metaRef = doc(db, 'users', userId, 'media', hash);
-  const existing = await getDoc(metaRef);
-  if (existing.exists()) return ref;
-
-  const chunks = splitBase64Chunks(bytesToBase64(data));
-  const meta: MediaMeta = {
-    hash,
-    mimeType,
-    size: data.byteLength,
-    chunkCount: chunks.length,
-    createdAt: new Date().toISOString(),
-  };
-  // Chunks first, meta last: a meta doc therefore always means complete.
-  for (let start = 0; start < chunks.length; start += 400) {
-    const batch = writeBatch(db);
-    chunks.slice(start, start + 400).forEach((chunk, offset) => {
-      batch.set(
-        doc(db, 'users', userId, 'media', hash, 'chunks', String(start + offset)),
-        { data: chunk },
-      );
-    });
-    await batch.commit();
+  const queueDb = cacheDb();
+  if (queueDb) {
+    try {
+      await queueDb.queue.add({
+        hash, userId, mimeType, size: data.byteLength, blob,
+        state: 'pending', attempts: 0, createdAt: Date.now(),
+      });
+      if (syncProgress.active) {
+        syncProgress.total += 1;
+        syncProgress.pending += 1;
+        emitSyncProgress();
+      }
+    } catch {
+      // Đã có trong hàng đợi/cache từ lần nhập trước — khử trùng theo hash.
+    }
   }
-  const metaBatch = writeBatch(db);
-  metaBatch.set(metaRef, meta);
-  await metaBatch.commit();
+  void processMediaQueue(userId);
   return ref;
+}
+
+/**
+ * Store media bytes once per content hash; returns the `media://` ref.
+ * Giờ là xếp hàng nền (xem queueMediaByHash) — không còn chờ tải xong.
+ */
+export async function storeMediaByHash(
+  userId: string,
+  data: Uint8Array,
+  mimeType: string,
+): Promise<string> {
+  return queueMediaByHash(userId, data, mimeType);
 }
 
 /** Resolve a media:// ref to a playable blob URL (cache → Firestore). */
@@ -183,6 +491,8 @@ export async function resolveMediaRef(
   if (inMemory) return inMemory;
 
   try {
+    const queued = await cacheDb()?.queue.get(hash);
+    if (queued?.blob) return cacheBlob(hash, queued.blob);
     const cached = await cacheDb()?.media.get(hash);
     if (cached?.blob) return cacheBlob(hash, cached.blob);
   } catch {

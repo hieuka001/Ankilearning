@@ -55,6 +55,7 @@ type ProfileWithProgress = UserProfile & { xp?: number; level?: number };
 
 const BackgroundMusic = lazy(() => import('./components/BackgroundMusic'));
 const NotificationCenter = lazy(() => import('./components/NotificationCenter'));
+const MediaSyncBanner = lazy(() => import('./components/MediaSyncBanner'));
 const Dashboard = lazy(() => import('./pages/Dashboard'));
 const Decks = lazy(() => import('./pages/Decks'));
 const Study = lazy(() => import('./pages/Study'));
@@ -650,6 +651,9 @@ export default function App() {
               <Suspense fallback={null}><NotificationCenter user={user} profile={profile} /></Suspense>
             </header>
 
+            {user && (
+              <Suspense fallback={null}><MediaSyncBanner userId={user.uid} /></Suspense>
+            )}
             <div data-scroll-root className="smooth-scroll min-w-0 flex-1 overflow-y-auto">
               <div className="page-shell">
                 <Suspense fallback={<PageLoader />}>
