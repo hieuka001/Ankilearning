@@ -102,10 +102,53 @@ export function cleanAnkiTemplateSyntax(
   result = stripConditionalBlocks(result);
   result = stripHintArtifacts(result);
 
+  // {{{Field}}} còn sót (ba ngoặc) -> bỏ hẳn, không để lại dấu }.
+  result = result.replace(/\{\{\{[^{}]*\}\}\}/g, '');
+
   result = result.replace(/\{\{([^{}]+)\}\}/g, (match, inner: string) => {
     if (preserveCloze && /^c\d+::/i.test(inner.trim())) return match;
     return '';
   });
 
   return result;
+}
+
+/**
+ * Gợi ý ẩn của thẻ: ưu tiên card.hint (bản nhập mới), sau đó trường phụ
+ * tên Hint/Gợi ý (thẻ đã nhập trước đây vẫn còn extraFields). Trả về
+ * văn bản thuần hoặc undefined khi thẻ không có gợi ý.
+ */
+export function extractCardHint(card: {
+  hint?: string;
+  extraFields?: Record<string, string>;
+}): string | undefined {
+  const candidates = [
+    card.hint,
+    card.extraFields?.Hint,
+    card.extraFields?.hint,
+    card.extraFields?.['Gợi ý'],
+    card.extraFields?.['Goi y'],
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const text = cleanAnkiTemplateSyntax(candidate, { preserveCloze: false })
+      .replace(/<[^>]*>/g, '')
+      .replace(/&nbsp;/gi, ' ')
+      .trim();
+    if (text) return text;
+  }
+  return undefined;
+}
+
+/**
+ * Bỏ nội dung gợi ý đã bị in thẳng vào mặt thẻ (bản nhập cũ) để gợi ý
+ * chỉ hiện khi bấm "Hiện gợi ý". Chỉ xoá đúng chuỗi gợi ý, không đụng
+ * nội dung khác.
+ */
+export function removeHintFromHtml(html: string, hint: string | undefined): string {
+  if (!html || !hint) return html;
+  const escaped = hint.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return html
+    .replace(new RegExp(`<div[^>]*>\\s*${escaped}\\s*</div>`, 'gi'), '')
+    .split(hint).join('');
 }

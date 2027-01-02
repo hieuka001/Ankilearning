@@ -86,6 +86,9 @@ export default function AudioButton({
       ) : (
         <Volume2 className="h-4 w-4" />
       )}
+      {size !== 'icon' && size !== 'icon-sm' && (
+        <span className="ml-1.5 text-xs font-semibold">{isPlaying ? 'Dừng' : label}</span>
+      )}
     </Button>
   );
 }

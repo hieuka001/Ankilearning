@@ -141,6 +141,8 @@ export interface Flashcard {
   frontAudio?: string[];
   backAudio?: string[];
   audioUrls?: string[];
+  /** Gợi ý ẩn (trường Hint của Anki) — bấm "Hiện gợi ý" mới hiện khi học. */
+  hint?: string;
   extraFields?: Record<string, string>;
   noteType?: string;
   tags: string[];

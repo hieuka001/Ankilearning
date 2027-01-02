@@ -1,7 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import DOMPurify from 'dompurify';
 import { AnimatePresence, motion } from 'motion/react';
-import { Archive, Ban, RotateCcw, Volume2, X } from 'lucide-react';
+import { Archive, Ban, Lightbulb, RotateCcw, Volume2, X } from 'lucide-react';
+import AudioButton from '../components/AudioButton';
 import type { Flashcard } from '../types';
 import {
   formatScheduledDelay,
@@ -12,7 +13,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { useGestureSwipe } from './useGestureSwipe';
 import { clozeToPlainText, parseClozeText, renderClozeBack, renderClozeFront } from './cloze';
-import { cleanAnkiTemplateSyntax } from '../lib/ankiContent';
+import { cleanAnkiTemplateSyntax, extractCardHint, removeHintFromHtml } from '../lib/ankiContent';
 
 interface RatingPreview {
   rating: SchedulerRating;
@@ -381,7 +382,18 @@ export const ReviewCard = memo(function ReviewCard({
     if (isFlipped) setHasFlipped(true);
   }, [isFlipped]);
   const schedule = useMemo(() => normalizeCardSchedule(card), [card]);
-  const frontHtml = useMemo(() => sanitizeReviewHtml(contentForSide(card, false)), [card]);
+  // Gợi ý ẩn (trường Hint của Anki, vd Destination "v____e"): ẩn mặc định,
+  // bấm "Hiện gợi ý" mới hiện; bản nhập cũ in thẳng gợi ý lên mặt thẻ thì
+  // gỡ khỏi HTML mặt trước. Thẻ mới -> ẩn lại.
+  const cardHint = useMemo(() => extractCardHint(card), [card]);
+  const [hintShown, setHintShown] = useState(false);
+  useEffect(() => {
+    setHintShown(false);
+  }, [card.id]);
+  const frontHtml = useMemo(
+    () => sanitizeReviewHtml(removeHintFromHtml(contentForSide(card, false), cardHint)),
+    [card, cardHint],
+  );
   const backHtml = useMemo(
     () => (hasFlipped ? sanitizeReviewHtml(contentForSide(card, true)) : ''),
     [card, hasFlipped],
@@ -521,8 +533,8 @@ export const ReviewCard = memo(function ReviewCard({
                             event.stopPropagation();
                             onSpeak(speakTextForSide(card, sideFlipped));
                           }}
-                          aria-label="Đọc thẻ"
-                          title="Đọc thẻ thành tiếng"
+                          aria-label="Đọc thẻ bằng giọng đám mây"
+                          title="Đọc bằng giọng đám mây"
                         >
                           <Volume2 className="h-4 w-4" />
                         </Button>
@@ -543,6 +555,53 @@ export const ReviewCard = memo(function ReviewCard({
                         tabIndex={visible ? 0 : -1}
                       />
                     ))}
+                    {/* Audio gốc nhập kèm từ Anki (từ + câu ví dụ của
+                        Destination): nút phát riêng, ghi rõ "Audio gốc"
+                        để phân biệt với nút loa đọc đám mây ở góc thẻ. */}
+                    {(() => {
+                      const sideAudio = Array.from(new Set(
+                        (sideFlipped ? card.backAudio : card.frontAudio) || [],
+                      )).filter(Boolean);
+                      if (sideAudio.length === 0) return null;
+                      return (
+                        <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                          {sideAudio.map((src, audioIndex) => (
+                            <AudioButton
+                              key={`${src.slice(0, 64)}-${audioIndex}`}
+                              src={src}
+                              size="sm"
+                              variant="outline"
+                              className="h-10 rounded-full px-3"
+                              label={sideAudio.length > 1 ? `Audio gốc ${audioIndex + 1}` : 'Audio gốc'}
+                            />
+                          ))}
+                        </div>
+                      );
+                    })()}
+                    {!sideFlipped && cardHint && (
+                      <div className="mt-3 flex justify-center">
+                        {hintShown ? (
+                          <p className="rounded-full bg-amber-100 px-4 py-2 text-base font-bold tracking-widest text-amber-800 dark:bg-amber-500/15 dark:text-amber-200">
+                            {cardHint}
+                          </p>
+                        ) : (
+                          <Button
+                            type="button"
+                            data-no-card-swipe="true"
+                            variant="outline"
+                            className="h-10 gap-1.5 rounded-full px-4 text-sm font-semibold"
+                            tabIndex={visible ? 0 : -1}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setHintShown(true);
+                            }}
+                          >
+                            <Lightbulb className="h-4 w-4" />
+                            Hiện gợi ý
+                          </Button>
+                        )}
+                      </div>
+                    )}
                     <div
                       className="mt-4 text-lg font-semibold leading-8"
                       dangerouslySetInnerHTML={{ __html: sideHtml }}

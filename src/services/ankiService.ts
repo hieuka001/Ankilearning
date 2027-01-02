@@ -94,6 +94,8 @@ export interface AnkiCard {
   frontAudio?: string[];
   backAudio?: string[];
   audioUrls?: string[];
+  /** Gợi ý ẩn của thẻ (trường Hint / {{hint:...}}) — bấm mới hiện khi học. */
+  hint?: string;
   extraFields?: Record<string, string>;
   noteType?: string;
   tags?: string[];
@@ -1090,7 +1092,18 @@ function renderAnkiTemplate(template: string, fieldMap: Record<string, string>, 
     if (result === before) break;
   }
 
-  result = result.replace(/\{\{(?:type|cloze|hint):([^}]+)\}\}/gi, (_, fieldName) => {
+  // {{hint:Field}} KHÔNG in thẳng vào mặt thẻ: gợi ý được tách riêng
+  // (card.hint) và chỉ hiện khi người học bấm "Hiện gợi ý".
+  result = result.replace(/\{\{hint:([^}]+)\}\}/gi, '');
+
+  result = result.replace(/\{\{(?:type|cloze):([^}]+)\}\}/gi, (_, fieldName) => {
+    const key = String(fieldName).trim();
+    return fieldMap[key] ?? '';
+  });
+
+  // {{{Field}}} (ba ngoặc, chèn HTML thô) phải xử lý trước {{Field}},
+  // nếu không sẽ sót một dấu } trên thẻ (bộ Destination dùng {{{PoS1}}}).
+  result = result.replace(/\{\{\{([^{}]+)\}\}\}/g, (_, fieldName) => {
     const key = String(fieldName).trim();
     return fieldMap[key] ?? '';
   });
@@ -1223,9 +1236,47 @@ function buildExtraFields(fieldNames: string[], fieldValues: string[]): Record<s
   const extra: Record<string, string> = {};
   fieldNames.forEach((name, index) => {
     const value = fieldValues[index];
-    if (value?.trim()) extra[name] = cleanAnkiTemplateSyntax(value);
+    if (!value?.trim()) return;
+    // Trường media (Sound/Img...) đã tách riêng; trường chữ khổng lồ
+    // (vd LacViet của Destination, vài KB/thẻ) bị cắt ngắn — extraFields
+    // chỉ để tham khảo, không được ăn ngân sách của audio/ảnh.
+    if (/\[sound:|<img\b/i.test(value)) return;
+    const cleaned = cleanAnkiTemplateSyntax(value).trim();
+    if (cleaned) extra[name] = cleaned.length > 400 ? `${cleaned.slice(0, 400)}…` : cleaned;
   });
   return Object.keys(extra).length > 0 ? extra : undefined;
+}
+
+/**
+ * Gợi ý ẩn của note: trường được template gọi qua {{hint:X}} hoặc trường
+ * tên Hint/Gợi ý. Tách riêng thành card.hint để khi học bấm mới hiện,
+ * thay vì in thẳng lên mặt thẻ như trước.
+ */
+function extractNoteHint(
+  fieldNames: string[],
+  fieldValues: string[],
+  templates: string[],
+): string | undefined {
+  const fieldMap = buildFieldMap(fieldNames, fieldValues);
+  const hintFieldNames = new Set<string>();
+  templates.forEach((template) => {
+    for (const match of template.matchAll(/\{\{hint:([^}]+)\}\}/gi)) {
+      hintFieldNames.add(String(match[1]).trim());
+    }
+  });
+  fieldNames.forEach((name) => {
+    if (/^(hint|gợi ý|goi y)$/i.test(name.trim())) hintFieldNames.add(name);
+  });
+  for (const name of hintFieldNames) {
+    const raw = fieldMap[name];
+    if (!raw?.trim()) continue;
+    const text = cleanAnkiTemplateSyntax(raw, { preserveCloze: false })
+      .replace(/<[^>]*>/g, '')
+      .replace(/&nbsp;/gi, ' ')
+      .trim();
+    if (text) return text;
+  }
+  return undefined;
 }
 
 function combineBackFields(fieldValues: string[], fieldNames: string[]): string {
@@ -1554,6 +1605,7 @@ export async function importAnkiApkg(file: File, options: AnkiImportOptions = {}
       frontAudio: frontProcessed.audioUrls,
       backAudio: backAudioUrls,
       audioUrls: [...frontProcessed.audioUrls, ...backAudioUrls],
+      hint: extractNoteHint(fieldNames, fieldValues, [template.qfmt, template.afmt]),
       extraFields: buildExtraFields(fieldNames, fieldValues),
       noteType: model.name,
       tags,

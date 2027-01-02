@@ -213,6 +213,7 @@ export default function Decks({ user }: DecksProps) {
             backImages: stripMedia ? [] : (card.backImages || []),
             frontAudio: stripMedia ? [] : (card.frontAudio || []),
             backAudio: stripMedia ? [] : (card.backAudio || []),
+            ...(card.hint ? { hint: card.hint } : {}),
             audioUrls: stripMedia ? [] : (card.audioUrls || []),
             tags: card.tags || [],
             // Giữ tiến độ học từ Anki (nếu có) thay vì đặt lại mọi thẻ thành thẻ mới.
