@@ -177,8 +177,8 @@ export default function Decks({ user }: DecksProps) {
       }
 
       let importedCardTotal = 0;
+      let mediaStrippedCardCount = 0;
       for (const ankiDeck of importableDecks) {
-        importedCardTotal += ankiDeck.cards.length;
         const deckRef = await addDoc(collection(db, 'decks'), {
           ownerId: user.uid,
           authorName: user.displayName || 'Người dùng',
@@ -190,12 +190,15 @@ export default function Decks({ user }: DecksProps) {
           isPublic: false
         });
 
-        const cardPromises = ankiDeck.cards.map(card =>
-          addDoc(collection(db, `decks/${deckRef.id}/cards`), {
+        const buildCardPayload = (card: typeof ankiDeck.cards[number], stripMedia = false) => {
+          const stripDataMedia = (html: string) => (html || '')
+            .replace(/<img\b[^>]*>/gi, '<span>Ảnh đã bỏ qua do quá lớn</span>')
+            .replace(/data:(?:image|audio)\/[^"'\s)]+/g, '');
+          return {
             deckId: deckRef.id,
             ownerId: user.uid,
-            front: card.front,
-            back: card.back,
+            front: stripMedia ? stripDataMedia(card.front) : card.front,
+            back: stripMedia ? stripDataMedia(card.back) : card.back,
             type: card.type || 'basic',
             // Contract fields for note types (cloze/reversed) — only when present.
             ...(card.cardType ? { cardType: card.cardType } : {}),
@@ -203,22 +206,36 @@ export default function Decks({ user }: DecksProps) {
             ...(typeof card.clozeIndex === 'number' ? { clozeIndex: card.clozeIndex } : {}),
             noteType: card.noteType || '',
             noteId: card.noteId || '',
-            extraFields: card.extraFields || {},
-            imageUrl: card.frontImage || '',
-            backImageUrl: card.backImage || '',
-            frontImages: card.frontImages || [],
-            backImages: card.backImages || [],
-            frontAudio: card.frontAudio || [],
-            backAudio: card.backAudio || [],
-            audioUrls: card.audioUrls || [...(card.frontAudio || []), ...(card.backAudio || [])],
+            extraFields: stripMedia ? {} : (card.extraFields || {}),
+            imageUrl: stripMedia ? '' : (card.frontImage || ''),
+            backImageUrl: stripMedia ? '' : (card.backImage || ''),
+            frontImages: stripMedia ? [] : (card.frontImages || []),
+            backImages: stripMedia ? [] : (card.backImages || []),
+            frontAudio: stripMedia ? [] : (card.frontAudio || []),
+            backAudio: stripMedia ? [] : (card.backAudio || []),
+            audioUrls: stripMedia ? [] : (card.audioUrls || []),
             tags: card.tags || [],
             // Giữ tiến độ học từ Anki (nếu có) thay vì đặt lại mọi thẻ thành thẻ mới.
             ...(card.schedule ?? createInitialCardSchedule()),
             createdAt: new Date().toISOString()
-          })
-        );
+          };
+        };
 
-        await Promise.all(cardPromises);
+        const cardResults = await Promise.all(ankiDeck.cards.map(async (card) => {
+          try {
+            await addDoc(collection(db, `decks/${deckRef.id}/cards`), buildCardPayload(card));
+            return true;
+          } catch (error: any) {
+            // Lớp bảo vệ cuối: thẻ nào vẫn vượt giới hạn dung lượng document
+            // thì nhập lại bản đã bỏ media thay vì làm hỏng cả lần nhập.
+            const message = String(error?.message || '');
+            if (!/exceeds the maximum allowed size|too large|1048576/i.test(message)) throw error;
+            await addDoc(collection(db, `decks/${deckRef.id}/cards`), buildCardPayload(card, true));
+            mediaStrippedCardCount += 1;
+            return true;
+          }
+        }));
+        importedCardTotal += cardResults.filter(Boolean).length;
       }
 
       toast.success(`Đã nhập thành công ${importableDecks.length} bộ thẻ (${importedCardTotal} thẻ) từ Anki.`, { id: toastId });
@@ -232,16 +249,31 @@ export default function Decks({ user }: DecksProps) {
       const skippedAudioCount = ankiDecks.reduce((sum, deck) => sum + (deck.skippedAudioCount || 0), 0);
       const importedImageCount = ankiDecks.reduce((sum, deck) => sum + (deck.importedImageCount || 0), 0);
       const skippedImageCount = ankiDecks.reduce((sum, deck) => sum + (deck.skippedImageCount || 0), 0);
+      const compressedImageCount = ankiDecks.reduce((sum, deck) => sum + (deck.compressedImageCount || 0), 0);
+      const droppedImageCount = ankiDecks.reduce((sum, deck) => sum + (deck.droppedImageCount || 0), 0);
       if (importedAudioCount > 0 || skippedAudioCount > 0 || importedImageCount > 0 || skippedImageCount > 0) {
+        const mediaNotes: string[] = [];
+        if (compressedImageCount > 0) mediaNotes.push(`${compressedImageCount} ảnh đã nén nhỏ lại`);
+        if (droppedImageCount > 0) mediaNotes.push(`${droppedImageCount} ảnh quá lớn đã bỏ qua`);
+        const otherSkipped = Math.max(0, skippedAudioCount + skippedImageCount - droppedImageCount);
+        if (otherSkipped > 0) mediaNotes.push(`${otherSkipped} file media quá lớn đã bỏ qua`);
+        if (mediaStrippedCardCount > 0) mediaNotes.push(`${mediaStrippedCardCount} thẻ đã nhập không kèm media do quá khổ`);
         toast.info(
           `Media Anki: ${importedAudioCount} audio, ${importedImageCount} ảnh đã đồng bộ` +
-          (skippedAudioCount + skippedImageCount > 0 ? `; ${skippedAudioCount + skippedImageCount} file quá lớn đã bỏ qua.` : '.')
+          (mediaNotes.length > 0 ? `; ${mediaNotes.join('; ')}.` : '.'),
+          { duration: 9000 }
         );
       }
       handleRefresh();
     } catch (error: any) {
       console.error("Anki Import Error:", error);
-      toast.error("Lỗi khi nhập tệp Anki: " + (error.message || "Lỗi không xác định"), { id: toastId });
+      // Không bao giờ hiện lỗi thô tiếng Anh/đường dẫn hệ thống cho người
+      // dùng; chỉ giữ lại các thông báo tiếng Việt đã soạn sẵn.
+      const rawMessage = String(error?.message || '');
+      const friendlyMessage = /tệp|thẻ|quá lớn|không đọc được|không tìm thấy|export lại/i.test(rawMessage)
+        ? rawMessage
+        : 'Không nhập được tệp Anki. Hãy kiểm tra lại tệp và kết nối mạng rồi thử lại.';
+      toast.error("Lỗi khi nhập tệp Anki: " + friendlyMessage, { id: toastId });
     } finally {
       setIsImporting(false);
       if (fileInputRef.current) fileInputRef.current.value = '';

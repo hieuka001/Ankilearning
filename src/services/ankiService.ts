@@ -2,8 +2,19 @@ import JSZip from 'jszip';
 import initSqlJs from 'sql.js';
 import { decompress } from 'fzstd';
 import { clozeToPlainText } from '../review/cloze';
+import { cleanAnkiTemplateSyntax } from '../lib/ankiContent';
 
 const DEFAULT_INLINE_MAX_BYTES = 256 * 1024;
+
+/**
+ * Ngân sách dung lượng cho MỘT document thẻ trên Firestore (giới hạn cứng
+ * 1 MiB = 1.048.576 byte). Thẻ nhập từ Anki nhúng ảnh base64 vào nhiều chỗ
+ * (HTML mặt trước/sau, imageUrl, frontImages...) nên một ảnh 256KB có thể
+ * nhân lên thành >1MB và làm hỏng cả lần nhập (lỗi thật 02/01/2027 với bộ
+ * Destination B1&2). Mọi thẻ đều được ép xuống dưới ngưỡng này trước khi
+ * trả về: khử trùng lặp, nén ảnh, và chỉ bỏ ảnh khi không còn cách nào.
+ */
+export const FIRESTORE_CARD_BUDGET_BYTES = 900_000;
 
 /** Kích thước .apkg tối đa được phép import (150MB). */
 export const MAX_APKG_BYTES = 150 * 1024 * 1024;
@@ -97,17 +108,32 @@ export interface AnkiDeck {
   skippedAudioCount?: number;
   importedImageCount?: number;
   skippedImageCount?: number;
+  /** Số ảnh đã được nén nhỏ lại để thẻ vừa ngân sách dung lượng. */
+  compressedImageCount?: number;
+  /** Số ảnh buộc phải bỏ qua vì nén vẫn không vừa ngân sách dung lượng. */
+  droppedImageCount?: number;
   /** Số thẻ bị bỏ qua vì trùng noteId (đã có từ trước hoặc trùng trong cùng file). */
   duplicatesSkipped?: number;
   /** Cảnh báo đi kèm lần import (ví dụ: tệp lớn). */
   warnings?: string[];
 }
 
+export type AnkiImageCompressor = (
+  dataUrl: string,
+  targetBytes: number,
+) => Promise<string | undefined>;
+
 export interface AnkiImportOptions {
   inlineMaxBytes?: number;
   onLargeMedia?: (filename: string, data: Uint8Array, mimeType: string) => Promise<string | undefined>;
   /** noteId đã tồn tại ở đích đến — note thuộc nhóm này sẽ bị bỏ qua khi import. */
   existingNoteIds?: Set<string>;
+  /** Ngân sách byte cho một thẻ (mặc định FIRESTORE_CARD_BUDGET_BYTES). */
+  cardBudgetBytes?: number;
+  /** Hàm nén ảnh tuỳ chỉnh (test dùng bản giả; mặc định nén bằng canvas). */
+  imageCompressor?: AnkiImageCompressor;
+  /** Báo mỗi ảnh được nén ngay lúc đọc media (để đếm cho bản tóm tắt). */
+  onImageCompressed?: () => void;
 }
 
 interface AnkiFieldDef {
@@ -134,6 +160,12 @@ interface AnkiModel {
 interface MediaStats {
   imported: number;
   skipped: number;
+  compressed: number;
+  dropped: number;
+}
+
+function emptyMediaStats(): MediaStats {
+  return { imported: 0, skipped: 0, compressed: 0, dropped: 0 };
 }
 
 interface ProcessedField {
@@ -143,6 +175,319 @@ interface ProcessedField {
   imageUrls: string[];
   audioRefs: string[];
   imageRefs: string[];
+}
+
+const textEncoder = new TextEncoder();
+
+/**
+ * Ước lượng dung lượng document thẻ khi ghi lên Firestore: JSON của thẻ
+ * (UTF-8) cộng hao phí cho các trường nơi gọi bổ sung (deckId, ownerId,
+ * lịch học mặc định, createdAt...). Ước lượng thiên về phía an toàn.
+ */
+export function estimateImportedCardBytes(card: AnkiCard): number {
+  return textEncoder.encode(JSON.stringify(card)).byteLength + 8192;
+}
+
+function uniqueStrings(values: (string | undefined)[] | undefined): string[] {
+  return Array.from(new Set((values || []).filter((value): value is string => Boolean(value))));
+}
+
+/** Mọi data-URI ảnh trong thẻ kèm số bản sao của nó. */
+function collectCardDataImages(card: AnkiCard): Map<string, number> {
+  const images = new Map<string, number>();
+  const add = (url: string | undefined, copies = 1) => {
+    if (!url || !url.startsWith('data:image/')) return;
+    images.set(url, (images.get(url) || 0) + copies);
+  };
+  [card.front, card.back].forEach((html) => {
+    const matches = (html || '').match(/data:image\/[^"'\s)]+/g) || [];
+    matches.forEach((url) => add(url));
+  });
+  add(card.frontImage);
+  add(card.backImage);
+  (card.frontImages || []).forEach((url) => add(url));
+  (card.backImages || []).forEach((url) => add(url));
+  Object.values(card.extraFields || {}).forEach((value) => {
+    const matches = value.match(/data:image\/[^"'\s)]+/g) || [];
+    matches.forEach((url) => add(url));
+  });
+  return images;
+}
+
+function replaceCardImageUrl(card: AnkiCard, from: string, to: string) {
+  card.front = (card.front || '').split(from).join(to);
+  card.back = (card.back || '').split(from).join(to);
+  if (card.frontImage === from) card.frontImage = to;
+  if (card.backImage === from) card.backImage = to;
+  card.frontImages = (card.frontImages || []).map((url) => (url === from ? to : url));
+  card.backImages = (card.backImages || []).map((url) => (url === from ? to : url));
+  if (card.extraFields) {
+    Object.keys(card.extraFields).forEach((key) => {
+      card.extraFields![key] = card.extraFields![key].split(from).join(to);
+    });
+  }
+}
+
+const IMAGE_OMITTED_PLACEHOLDER =
+  '<span class="anki-image-omitted">Ảnh đã bỏ qua do quá lớn</span>';
+
+function removeCardImageUrl(card: AnkiCard, url: string) {
+  const stripFromHtml = (html: string) => {
+    let placeholderUsed = false;
+    return (html || '').replace(/<img\b[^>]*>/gi, (tag) => {
+      if (!tag.includes(url)) return tag;
+      if (placeholderUsed) return '';
+      placeholderUsed = true;
+      return IMAGE_OMITTED_PLACEHOLDER;
+    }).split(url).join('');
+  };
+  card.front = stripFromHtml(card.front || '');
+  card.back = stripFromHtml(card.back || '');
+  if (card.frontImage === url) card.frontImage = '';
+  if (card.backImage === url) card.backImage = '';
+  card.frontImages = (card.frontImages || []).filter((item) => item !== url);
+  card.backImages = (card.backImages || []).filter((item) => item !== url);
+  if (card.extraFields) {
+    Object.keys(card.extraFields).forEach((key) => {
+      card.extraFields![key] = stripFromHtml(card.extraFields![key]);
+    });
+  }
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality: number): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    try {
+      canvas.toBlob((blob) => resolve(blob), type, quality);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+/**
+ * Nén một ảnh (Blob) xuống dưới `targetDataUrlBytes` bằng canvas: thu nhỏ
+ * cạnh dài nhất theo bậc 1024 → 256 và giảm chất lượng WebP/JPEG dần.
+ * Trả về data-URI nhỏ nhất đạt được, hoặc undefined khi không chạy được
+ * (Node/test, ảnh SVG, trình duyệt quá cũ).
+ */
+async function compressImageBlobToDataUrl(
+  blob: Blob,
+  targetDataUrlBytes: number,
+): Promise<string | undefined> {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return undefined;
+  if (blob.type === 'image/svg+xml') return undefined;
+
+  let source: ImageBitmap | HTMLImageElement;
+  let objectUrl = '';
+  try {
+    if (typeof createImageBitmap === 'function') {
+      source = await createImageBitmap(blob);
+    } else {
+      throw new Error('no createImageBitmap');
+    }
+  } catch {
+    objectUrl = URL.createObjectURL(blob);
+    source = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error('Không đọc được ảnh'));
+      img.src = objectUrl;
+    }).catch(() => {
+      URL.revokeObjectURL(objectUrl);
+      return undefined as unknown as HTMLImageElement;
+    });
+    if (!source) return undefined;
+  }
+
+  try {
+    const naturalWidth = 'naturalWidth' in source ? source.naturalWidth : source.width;
+    const naturalHeight = 'naturalHeight' in source ? source.naturalHeight : source.height;
+    if (!naturalWidth || !naturalHeight) return undefined;
+
+    const maxBlobBytes = Math.max(12_000, Math.floor(targetDataUrlBytes * 0.72));
+    let smallest: Blob | null = null;
+
+    for (const maxDimension of [1024, 800, 640, 480, 360, 256]) {
+      const scale = Math.min(1, maxDimension / Math.max(naturalWidth, naturalHeight));
+      const width = Math.max(1, Math.round(naturalWidth * scale));
+      const height = Math.max(1, Math.round(naturalHeight * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext('2d');
+      if (!context) return undefined;
+      context.fillStyle = '#ffffff';
+      context.fillRect(0, 0, width, height);
+      context.drawImage(source, 0, 0, width, height);
+
+      for (const quality of [0.82, 0.72, 0.62, 0.5, 0.4]) {
+        for (const type of ['image/webp', 'image/jpeg']) {
+          const encoded = await canvasToBlob(canvas, type, quality);
+          if (!encoded || encoded.size === 0) continue;
+          // Safari cũ có thể trả PNG khi xin WebP — chỉ nhận đúng định dạng.
+          if (encoded.type && encoded.type !== type) continue;
+          if (!smallest || encoded.size < smallest.size) smallest = encoded;
+          if (encoded.size <= maxBlobBytes) return blobToDataUrl(encoded);
+        }
+      }
+      if (scale === 1 && maxDimension >= Math.max(naturalWidth, naturalHeight)) {
+        // Ảnh gốc đã nhỏ hơn bậc đầu tiên; các bậc sau vẫn thu nhỏ tiếp.
+      }
+    }
+
+    return smallest ? blobToDataUrl(smallest) : undefined;
+  } finally {
+    if ('close' in source && typeof source.close === 'function') source.close();
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+  }
+}
+
+async function compressImageDataUrlWithCanvas(
+  dataUrl: string,
+  targetDataUrlBytes: number,
+): Promise<string | undefined> {
+  try {
+    const response = await fetch(dataUrl);
+    const blob = await response.blob();
+    const compressed = await compressImageBlobToDataUrl(blob, targetDataUrlBytes);
+    return compressed && compressed.length < dataUrl.length ? compressed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface FitImportedCardResult {
+  card: AnkiCard;
+  compressedImages: number;
+  droppedImages: number;
+  droppedAudio: number;
+  estimatedBytes: number;
+}
+
+/**
+ * Ép một thẻ nhập từ Anki xuống dưới ngân sách dung lượng document:
+ * 1. Dọn cú pháp template còn sót và khử mọi bản sao media trùng lặp
+ *    (audioUrls trùng front/backAudio, frontImages trùng frontImage...).
+ * 2. Nén các ảnh data-URI lớn nhất cho tới khi vừa.
+ * 3. Bỏ các bản sao thừa (ảnh đơn lẻ đã có trong HTML, extraFields trùng).
+ * 4. Chỉ khi vẫn không vừa mới bỏ ảnh/audio lớn nhất — thẻ luôn nhập được,
+ *    không bao giờ làm hỏng cả lần nhập vì một thẻ quá khổ.
+ */
+export async function fitImportedCardToBudget(
+  input: AnkiCard,
+  options: AnkiImportOptions = {},
+): Promise<FitImportedCardResult> {
+  const budget = options.cardBudgetBytes ?? FIRESTORE_CARD_BUDGET_BYTES;
+  const compressor = options.imageCompressor ?? compressImageDataUrlWithCanvas;
+  const card: AnkiCard = JSON.parse(JSON.stringify(input)) as AnkiCard;
+  let compressedImages = 0;
+  let droppedImages = 0;
+  let droppedAudio = 0;
+
+  card.front = cleanAnkiTemplateSyntax(card.front || '');
+  card.back = cleanAnkiTemplateSyntax(card.back || '');
+  if (card.clozeText) card.clozeText = cleanAnkiTemplateSyntax(card.clozeText);
+  if (card.extraFields) {
+    Object.keys(card.extraFields).forEach((key) => {
+      card.extraFields![key] = cleanAnkiTemplateSyntax(card.extraFields![key]);
+    });
+  }
+
+  // Khử trùng lặp media: audioUrls là bản sao của front/backAudio;
+  // frontImages/backImages không cần lặp lại ảnh đơn lẻ của cùng mặt.
+  const knownAudio = new Set([...(card.frontAudio || []), ...(card.backAudio || [])]);
+  const leftoverAudio = uniqueStrings(card.audioUrls).filter((url) => !knownAudio.has(url));
+  card.frontAudio = uniqueStrings(card.frontAudio);
+  card.backAudio = uniqueStrings([...(card.backAudio || []), ...leftoverAudio]);
+  card.audioUrls = [];
+  card.frontImages = uniqueStrings(card.frontImages).filter((url) => url !== card.frontImage);
+  card.backImages = uniqueStrings(card.backImages).filter((url) => url !== card.backImage);
+
+  let estimatedBytes = estimateImportedCardBytes(card);
+  if (estimatedBytes <= budget) {
+    return { card, compressedImages, droppedImages, droppedAudio, estimatedBytes };
+  }
+
+  // Bước 2: nén ảnh lớn nhất, lặp lại tới khi vừa hoặc không nén thêm được.
+  const attempted = new Set<string>();
+  for (let round = 0; round < 16 && estimatedBytes > budget; round += 1) {
+    const candidates = Array.from(collectCardDataImages(card).entries())
+      .filter(([url]) => !attempted.has(url))
+      .sort((a, b) => b[0].length * b[1] - a[0].length * a[1]);
+    if (candidates.length === 0) break;
+    const [url, copies] = candidates[0];
+    attempted.add(url);
+    const excess = estimatedBytes - budget;
+    const target = Math.max(24_000, url.length - Math.ceil(excess / copies) - 1024);
+    if (target >= url.length) continue;
+    const compressed = await compressor(url, target).catch(() => undefined);
+    if (compressed && compressed.length < url.length) {
+      replaceCardImageUrl(card, url, compressed);
+      compressedImages += 1;
+      estimatedBytes = estimateImportedCardBytes(card);
+    }
+  }
+
+  // Bước 3: bỏ bản sao thừa — ảnh đơn lẻ đã nằm trong HTML của mặt đó thì
+  // bản sao ở trường riêng là thừa; extraFields trùng nội dung hai mặt.
+  if (estimatedBytes > budget) {
+    if (card.frontImage && (card.front || '').includes(card.frontImage)) card.frontImage = '';
+    if (card.backImage && (card.back || '').includes(card.backImage)) card.backImage = '';
+    if (card.backImage && card.backImage === card.frontImage) card.backImage = '';
+    card.extraFields = undefined;
+    estimatedBytes = estimateImportedCardBytes(card);
+  }
+
+  // Bước 4: bỏ ảnh lớn nhất (kèm placeholder) cho tới khi vừa.
+  while (estimatedBytes > budget) {
+    const candidates = Array.from(collectCardDataImages(card).keys())
+      .sort((a, b) => b.length - a.length);
+    if (candidates.length === 0) break;
+    removeCardImageUrl(card, candidates[0]);
+    droppedImages += 1;
+    estimatedBytes = estimateImportedCardBytes(card);
+  }
+
+  // Audio data-URI quá khổ cũng không được làm hỏng lần nhập.
+  while (estimatedBytes > budget) {
+    const audios = uniqueStrings([...(card.frontAudio || []), ...(card.backAudio || [])])
+      .filter((url) => url.startsWith('data:'))
+      .sort((a, b) => b.length - a.length);
+    if (audios.length === 0) break;
+    const victim = audios[0];
+    card.frontAudio = (card.frontAudio || []).filter((url) => url !== victim);
+    card.backAudio = (card.backAudio || []).filter((url) => url !== victim);
+    droppedAudio += 1;
+    estimatedBytes = estimateImportedCardBytes(card);
+  }
+
+  // Cuối cùng: nội dung chữ khổng lồ bị cắt ngắn thay vì làm hỏng lần nhập.
+  if (estimatedBytes > budget) {
+    card.extraFields = undefined;
+    const note = '\n[Nội dung đã rút gọn do quá dài]';
+    while (estimateImportedCardBytes(card) > budget && (card.front.length > 200 || card.back.length > 200)) {
+      const excess = estimateImportedCardBytes(card) - budget;
+      if (card.back.length >= card.front.length && card.back.length > 200) {
+        card.back = card.back.slice(0, Math.max(200, card.back.length - excess - note.length)) + note;
+      } else if (card.front.length > 200) {
+        card.front = card.front.slice(0, Math.max(200, card.front.length - excess - note.length)) + note;
+      } else {
+        break;
+      }
+    }
+    estimatedBytes = estimateImportedCardBytes(card);
+  }
+
+  return { card, compressedImages, droppedImages, droppedAudio, estimatedBytes };
 }
 
 function decodeHtmlEntities(value: string): string {
@@ -170,7 +515,7 @@ function decodeHtmlEntities(value: string): string {
 
 function stripHtmlToPlainText(html: string): string {
   if (!html) return '';
-  let text = html
+  let text = cleanAnkiTemplateSyntax(html)
     .replace(/{{c\d+::autocloze}}/g, '')
     .replace(/{{c\d+::(.*?)(::.*?)?}}/g, '$1')
     .replace(/<(br|div|p)\s*\/?>/gi, '\n')
@@ -428,7 +773,27 @@ async function resolveEmbeddedMedia(
       if (uploaded) return uploaded;
     }
 
-    if (data.byteLength > inlineMaxBytes) return undefined;
+    if (data.byteLength > inlineMaxBytes) {
+      // Ảnh quá khổ: nén xuống dưới ngưỡng nhúng thay vì bỏ qua (Storage
+      // có thể không dùng được). Audio quá khổ vẫn bỏ qua như cũ.
+      if (mimeType.startsWith('image/')) {
+        const targetDataUrlBytes = Math.ceil(inlineMaxBytes * 4 / 3) + 64;
+        const compressed = options.imageCompressor
+          ? await options.imageCompressor(
+              `data:${mimeType};base64,${await file.async('base64')}`,
+              targetDataUrlBytes,
+            ).catch(() => undefined)
+          : await compressImageBlobToDataUrl(
+              new Blob([data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer], { type: mimeType }),
+              targetDataUrlBytes,
+            ).catch(() => undefined);
+        if (compressed) {
+          options.onImageCompressed?.();
+          return compressed;
+        }
+      }
+      return undefined;
+    }
 
     const base64 = await file.async('base64');
     return `data:${mimeType};base64,${base64}`;
@@ -708,17 +1073,22 @@ function buildFieldMap(fieldNames: string[], fieldValues: string[]): Record<stri
 function renderAnkiTemplate(template: string, fieldMap: Record<string, string>, frontSideHtml = ''): string {
   let result = template.replace(/\{\{FrontSide\}\}/gi, frontSideHtml);
 
-  result = result.replace(/\{\{#([^}]+)\}\}([\s\S]*?)\{\{\/\1\}\}/gi, (_, field, content) => {
-    const key = String(field).trim().replace(/^(type|cloze|hint):/i, '');
-    const value = fieldMap[key] ?? fieldMap[String(field).trim()] ?? '';
-    return value.trim() ? content : '';
-  });
-
-  result = result.replace(/\{\{\^([^}]+)\}\}([\s\S]*?)\{\{\/\1\}\}/gi, (_, field, content) => {
-    const key = String(field).trim();
-    const value = fieldMap[key] ?? '';
-    return value.trim() ? '' : content;
-  });
+  // Điều kiện lồng nhau ({{#A}}{{#B}}...{{/B}}{{/A}}) cần nhiều vòng:
+  // mỗi vòng xử lý các khối trong cùng trước, tới khi không còn thay đổi.
+  for (let round = 0; round < 10; round += 1) {
+    const before = result;
+    result = result.replace(/\{\{#([^}]+)\}\}([\s\S]*?)\{\{\/\1\}\}/gi, (_, field, content) => {
+      const key = String(field).trim().replace(/^(type|cloze|hint):/i, '');
+      const value = fieldMap[key] ?? fieldMap[String(field).trim()] ?? '';
+      return value.trim() ? content : '';
+    });
+    result = result.replace(/\{\{\^([^}]+)\}\}([\s\S]*?)\{\{\/\1\}\}/gi, (_, field, content) => {
+      const key = String(field).trim();
+      const value = fieldMap[key] ?? '';
+      return value.trim() ? '' : content;
+    });
+    if (result === before) break;
+  }
 
   result = result.replace(/\{\{(?:type|cloze|hint):([^}]+)\}\}/gi, (_, fieldName) => {
     const key = String(fieldName).trim();
@@ -731,7 +1101,10 @@ function renderAnkiTemplate(template: string, fieldMap: Record<string, string>, 
     return fieldMap[key] ?? '';
   });
 
-  return result;
+  // Cú pháp template có thể nằm ngay trong giá trị trường (bộ Destination
+  // B1&2 để lộ {{#PoS1}} (n) {{/PoS1}} và nhãn "▶ Hint" trên thẻ) — dọn
+  // lần cuối trước khi lưu, giữ nguyên cloze {{cN::...}} cho tầng hiển thị.
+  return cleanAnkiTemplateSyntax(result);
 }
 
 async function embedMediaInHtml(
@@ -793,7 +1166,7 @@ function isClozeContent(value: string) {
  */
 function clozeFieldToPlainText(rawField: string): string {
   if (!rawField) return '';
-  const text = rawField
+  const text = cleanAnkiTemplateSyntax(rawField)
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(div|p)>/gi, '\n')
     .replace(/<[^>]*>/g, '')
@@ -850,7 +1223,7 @@ function buildExtraFields(fieldNames: string[], fieldValues: string[]): Record<s
   const extra: Record<string, string> = {};
   fieldNames.forEach((name, index) => {
     const value = fieldValues[index];
-    if (value?.trim()) extra[name] = value;
+    if (value?.trim()) extra[name] = cleanAnkiTemplateSyntax(value);
   });
   return Object.keys(extra).length > 0 ? extra : undefined;
 }
@@ -1049,6 +1422,16 @@ export async function importAnkiApkg(file: File, options: AnkiImportOptions = {}
   const seenCardKeys = new Set<string>();
   const reversedModelCache = new Map<number, boolean>();
   const reversedNoteIds = new Set<string>();
+  // Đếm ảnh nén ngay lúc đọc media theo từng thẻ (mediaCache dùng chung nên
+  // một ảnh nén một lần chỉ đếm ở thẻ đầu tiên dùng nó).
+  let resolveCompressedImages = 0;
+  const importOptions: AnkiImportOptions = {
+    ...options,
+    onImageCompressed: () => {
+      resolveCompressedImages += 1;
+      options.onImageCompressed?.();
+    },
+  };
 
   for (const row of res[0].values as unknown[][]) {
     const noteId = String(row[0]);
@@ -1097,8 +1480,9 @@ export async function importAnkiApkg(file: File, options: AnkiImportOptions = {}
 
     if (!frontRaw.trim() && !backRaw.trim()) continue;
 
-    const frontProcessed = await processAnkiField(frontRaw, contents, mediaLookup, mediaCache, options);
-    const backProcessed = await processAnkiField(backRaw, contents, mediaLookup, mediaCache, options);
+    resolveCompressedImages = 0;
+    const frontProcessed = await processAnkiField(frontRaw, contents, mediaLookup, mediaCache, importOptions);
+    const backProcessed = await processAnkiField(backRaw, contents, mediaLookup, mediaCache, importOptions);
 
     // Media có thể nằm trong trường thô của note nhưng bị template bỏ
     // qua khi render. Quét bổ
@@ -1111,8 +1495,8 @@ export async function importAnkiApkg(file: File, options: AnkiImportOptions = {}
       .filter((ref) => !renderedAudioRefs.has(ref));
     const extraImageRefs = extractMediaReferences(rawFieldsHtml, imagePattern)
       .filter((ref) => !renderedImageRefs.has(ref));
-    const extraAudioUrls = await resolveMediaList(contents, mediaLookup, extraAudioRefs, mediaCache, options);
-    const extraImageUrls = await resolveMediaList(contents, mediaLookup, extraImageRefs, mediaCache, options);
+    const extraAudioUrls = await resolveMediaList(contents, mediaLookup, extraAudioRefs, mediaCache, importOptions);
+    const extraImageUrls = await resolveMediaList(contents, mediaLookup, extraImageRefs, mediaCache, importOptions);
 
     const backAudioUrls = [...backProcessed.audioUrls, ...extraAudioUrls];
     const backImageUrls = [...backProcessed.imageUrls, ...extraImageUrls];
@@ -1121,10 +1505,12 @@ export async function importAnkiApkg(file: File, options: AnkiImportOptions = {}
       ? backProcessed.html + extraImagesHtml
       : (backProcessed.plainText ? backProcessed.plainText + extraImagesHtml : extraImagesHtml);
 
-    const requestedAudio = frontProcessed.audioRefs.length + backProcessed.audioRefs.length + extraAudioRefs.length;
-    const importedAudio = frontProcessed.audioUrls.length + backProcessed.audioUrls.length + extraAudioUrls.length;
-    const requestedImages = frontProcessed.imageRefs.length + backProcessed.imageRefs.length + extraImageRefs.length;
-    const importedImages = frontProcessed.imageUrls.length + backProcessed.imageUrls.length + extraImageUrls.length;
+    const requestedAudio = new Set([
+      ...frontProcessed.audioRefs, ...backProcessed.audioRefs, ...extraAudioRefs,
+    ]).size;
+    const requestedImages = new Set([
+      ...frontProcessed.imageRefs, ...backProcessed.imageRefs, ...extraImageRefs,
+    ]).size;
 
     const isCloze = model.type === 1 || isClozeContent(frontRaw) || isClozeContent(backRaw) || fieldValues.some(isClozeContent);
 
@@ -1174,15 +1560,35 @@ export async function importAnkiApkg(file: File, options: AnkiImportOptions = {}
       ...(schedule ? { schedule } : {}),
     };
 
-    if (!decksResult[deckName]) decksResult[deckName] = [];
-    if (!deckAudioStats[deckName]) deckAudioStats[deckName] = { imported: 0, skipped: 0 };
-    if (!deckImageStats[deckName]) deckImageStats[deckName] = { imported: 0, skipped: 0 };
+    // Ép thẻ xuống dưới ngân sách document Firestore (khử trùng lặp media,
+    // nén ảnh, bỏ ảnh quá khổ nếu buộc phải) — một thẻ ảnh nặng không còn
+    // làm hỏng cả lần nhập nữa.
+    const fitted = await fitImportedCardToBudget(card, importOptions);
+    const fittedCard = fitted.card;
+    const retainedImages = new Set<string>([
+      fittedCard.frontImage || '',
+      fittedCard.backImage || '',
+      ...(fittedCard.frontImages || []),
+      ...(fittedCard.backImages || []),
+      ...extractMediaReferences(fittedCard.front || '', imagePattern),
+      ...extractMediaReferences(fittedCard.back || '', imagePattern),
+    ].filter(Boolean)).size;
+    const retainedAudio = new Set([
+      ...(fittedCard.frontAudio || []),
+      ...(fittedCard.backAudio || []),
+    ]).size;
 
-    deckAudioStats[deckName].imported += importedAudio;
-    deckAudioStats[deckName].skipped += Math.max(0, requestedAudio - importedAudio);
-    deckImageStats[deckName].imported += importedImages;
-    deckImageStats[deckName].skipped += Math.max(0, requestedImages - importedImages);
-    decksResult[deckName].push(card);
+    if (!decksResult[deckName]) decksResult[deckName] = [];
+    if (!deckAudioStats[deckName]) deckAudioStats[deckName] = emptyMediaStats();
+    if (!deckImageStats[deckName]) deckImageStats[deckName] = emptyMediaStats();
+
+    deckAudioStats[deckName].imported += retainedAudio;
+    deckAudioStats[deckName].skipped += Math.max(0, requestedAudio - retainedAudio);
+    deckImageStats[deckName].imported += retainedImages;
+    deckImageStats[deckName].skipped += Math.max(0, requestedImages - retainedImages);
+    deckImageStats[deckName].compressed += resolveCompressedImages + fitted.compressedImages;
+    deckImageStats[deckName].dropped += fitted.droppedImages;
+    decksResult[deckName].push(fittedCard);
   }
 
   db.close();
@@ -1213,8 +1619,8 @@ export async function importAnkiApkg(file: File, options: AnkiImportOptions = {}
   Object.keys(deckDuplicates).forEach((name) => {
     if (!decksResult[name]) {
       decksResult[name] = [];
-      deckAudioStats[name] = { imported: 0, skipped: 0 };
-      deckImageStats[name] = { imported: 0, skipped: 0 };
+      deckAudioStats[name] = emptyMediaStats();
+      deckImageStats[name] = emptyMediaStats();
     }
   });
 
@@ -1225,6 +1631,8 @@ export async function importAnkiApkg(file: File, options: AnkiImportOptions = {}
     skippedAudioCount: deckAudioStats[name]?.skipped || 0,
     importedImageCount: deckImageStats[name]?.imported || 0,
     skippedImageCount: deckImageStats[name]?.skipped || 0,
+    compressedImageCount: deckImageStats[name]?.compressed || 0,
+    droppedImageCount: deckImageStats[name]?.dropped || 0,
     duplicatesSkipped: deckDuplicates[name] || 0,
     ...(importWarnings.length > 0 ? { warnings: importWarnings } : {}),
   }));

@@ -12,7 +12,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { useGestureSwipe } from './useGestureSwipe';
 import { clozeToPlainText, parseClozeText, renderClozeBack, renderClozeFront } from './cloze';
-import AudioButton from '../components/AudioButton';
+import { cleanAnkiTemplateSyntax } from '../lib/ankiContent';
 
 interface RatingPreview {
   rating: SchedulerRating;
@@ -162,9 +162,13 @@ const reviewSanitizeConfig = {
 };
 
 function sanitizeReviewHtml(rawContent: string) {
-  const htmlReadyContent = renderMarkdownImagesInHtml(rawContent);
+  // Thẻ đã nhập từ trước có thể còn cú pháp template Anki trong nội dung
+  // ({{#PoS1}} (n) {{/PoS1}}, nhãn "▶ Hint"...) — dọn ngay khi hiển thị để
+  // không phải nhập lại bộ thẻ. Cloze {{cN::...}} được giữ cho renderer.
+  const cleanedContent = cleanAnkiTemplateSyntax(rawContent || '');
+  const htmlReadyContent = renderMarkdownImagesInHtml(cleanedContent);
   const looksLikeHtml = /<\/?[a-z][\s\S]*>/i.test(htmlReadyContent);
-  const source = looksLikeHtml ? htmlReadyContent : renderPlainReviewContent(rawContent);
+  const source = looksLikeHtml ? htmlReadyContent : renderPlainReviewContent(cleanedContent);
 
   if (typeof window === 'undefined') return source;
 
@@ -178,7 +182,18 @@ function sanitizeReviewHtml(rawContent: string) {
     element.setAttribute('target', '_blank');
     element.setAttribute('rel', 'noopener noreferrer');
   });
+  // Cùng một ảnh có thể xuất hiện hai lần trong một mặt thẻ (template
+  // FrontSide + trường ảnh riêng) — chỉ giữ lần đầu tiên.
+  const seenImageSources = new Set<string>();
   doc.body.querySelectorAll('img').forEach((element) => {
+    const src = element.getAttribute('src') || '';
+    if (src && seenImageSources.has(src)) {
+      const figure = element.closest('figure');
+      if (figure && figure.querySelectorAll('img').length === 1) figure.remove();
+      else element.remove();
+      return;
+    }
+    if (src) seenImageSources.add(src);
     element.setAttribute('loading', 'lazy');
     element.setAttribute('decoding', 'async');
     element.setAttribute('referrerpolicy', 'no-referrer');
@@ -231,8 +246,10 @@ function cardTypeChipLabel(card: Flashcard): string | null {
  */
 function speakTextForSide(card: Flashcard, isBackSide: boolean): string {
   const cloze = clozeRenderSource(card);
-  if (cloze) return clozeToPlainText(cloze.clozeText);
-  const raw = isBackSide ? card.back : card.front;
+  if (cloze) return clozeToPlainText(cleanAnkiTemplateSyntax(cloze.clozeText));
+  const raw = cleanAnkiTemplateSyntax(isBackSide ? card.back : card.front, {
+    preserveCloze: card.type === 'cloze',
+  });
   if (card.type === 'cloze') return clozeToPlainText(raw);
   return raw;
 }
@@ -251,17 +268,24 @@ function contentForSide(card: Flashcard, isFlipped: boolean) {
 
   const isBackSide = isFlipped;
   const rawContent = isBackSide ? card.back : card.front;
-  const content = rawContent;
+  const content = cleanAnkiTemplateSyntax(rawContent || '');
   if (card.type !== 'cloze') return content;
   return isFlipped
     ? content.replace(/\{\{c\d+::(.*?)\}\}/g, '<mark>$1</mark>')
     : content.replace(/\{\{c\d+::(.*?)\}\}/g, '<span class="rounded-md bg-zinc-200 px-2 py-1 text-zinc-500 dark:bg-white/10">[...]</span>');
 }
 
-function audioForSide(card: Flashcard, isBackSide: boolean) {
-  const sideAudio = isBackSide ? card.backAudio : card.frontAudio;
-  if (sideAudio?.length) return sideAudio;
-  return isBackSide ? [] : (card.audioUrls || []);
+/**
+ * Ảnh riêng của một mặt thẻ (imageUrl + frontImages/backImages), khử trùng
+ * lặp và bỏ những ảnh đã nhúng sẵn trong HTML của mặt đó — trước đây cùng
+ * một ảnh hiện cả ở đầu thẻ lẫn trong nội dung.
+ */
+function sideImagesNotInHtml(card: Flashcard, isBackSide: boolean, html: string): string[] {
+  const candidates = isBackSide
+    ? [card.backImageUrl, ...(card.backImages || [])]
+    : [card.imageUrl, ...(card.frontImages || [])];
+  return Array.from(new Set(candidates.filter((src): src is string => Boolean(src))))
+    .filter((src) => !html.includes(src) && !html.includes(src.replace(/&/g, '&amp;')));
 }
 
 function ReviewImage({
@@ -362,8 +386,6 @@ export const ReviewCard = memo(function ReviewCard({
     () => (hasFlipped ? sanitizeReviewHtml(contentForSide(card, true)) : ''),
     [card, hasFlipped],
   );
-  const imageUrl = isFlipped ? card.backImageUrl : card.imageUrl;
-  const contentLabel = isFlipped ? 'Đáp án' : 'Câu hỏi';
   const typeChip = cardTypeChipLabel(card);
 
   const handleRate = useCallback((rating: SchedulerRating) => {
@@ -456,8 +478,12 @@ export const ReviewCard = memo(function ReviewCard({
             {(['front', 'back'] as const).map((side) => {
               const sideFlipped = side === 'back';
               const visible = isFlipped === sideFlipped;
-              // Mặt sau chưa lật thì không mount audio/ảnh của nó (F4).
-              const audioSources = sideFlipped && !hasFlipped ? [] : audioForSide(card, sideFlipped);
+              // Mặt sau chưa lật thì không mount ảnh của nó (F4). Ảnh riêng
+              // đã nhúng trong HTML thì không hiện lại lần hai.
+              const sideHtml = sideFlipped ? backHtml : frontHtml;
+              const sideImages = sideFlipped && !hasFlipped
+                ? []
+                : sideImagesNotInHtml(card, sideFlipped, sideHtml);
               return (
                 <div
                   key={side}
@@ -480,14 +506,9 @@ export const ReviewCard = memo(function ReviewCard({
                       </p>
                     </div>
                     <div className="flex items-center gap-1">
-                      {audioSources.map((src, index) => (
-                        <AudioButton
-                          key={`${side}-${index}`}
-                          src={src}
-                          label={`Phát audio ${index + 1}`}
-                          className="h-10 w-10 rounded-xl"
-                        />
-                      ))}
+                      {/* Chỉ MỘT nút loa cho mỗi mặt thẻ: nút đọc đám mây.
+                          Audio nhập kèm từ Anki không còn hiện thành các
+                          nút loa phụ (trước đây có tới ba loa cạnh nhau). */}
                       {onSpeak && (
                         <Button
                           type="button"
@@ -513,10 +534,18 @@ export const ReviewCard = memo(function ReviewCard({
                     className="review-card-scroll review-card-html flex-1 overflow-y-auto overflow-x-hidden px-5 py-5 text-center"
                     onClick={handleHtmlClick}
                   >
-                    <ReviewImage src={sideFlipped ? (hasFlipped ? card.backImageUrl : undefined) : card.imageUrl} alt={contentLabel} onZoom={setZoomImage} tabIndex={visible ? 0 : -1} />
+                    {sideImages.map((src) => (
+                      <ReviewImage
+                        key={src}
+                        src={src}
+                        alt={sideFlipped ? 'Đáp án' : 'Câu hỏi'}
+                        onZoom={setZoomImage}
+                        tabIndex={visible ? 0 : -1}
+                      />
+                    ))}
                     <div
                       className="mt-4 text-lg font-semibold leading-8"
-                      dangerouslySetInnerHTML={{ __html: sideFlipped ? backHtml : frontHtml }}
+                      dangerouslySetInnerHTML={{ __html: sideHtml }}
                     />
                   </div>
                 </div>

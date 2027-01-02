@@ -9,6 +9,9 @@ import initSqlJs from 'sql.js';
 import {
   importAnkiApkg,
   exportAnkiApkgDetailed,
+  estimateImportedCardBytes,
+  fitImportedCardToBudget,
+  FIRESTORE_CARD_BUDGET_BYTES,
   MAX_APKG_BYTES,
   type AnkiDeck,
 } from '../src/services/ankiService';
@@ -183,7 +186,12 @@ test('export: gắn tham chiếu media thật, dùng model Cloze và csum đúng
 });
 
 /** Dựng một .apkg tổng hợp tối thiểu (schema legacy: col.models + bảng decks). */
-async function buildSyntheticApkg(models: Record<string, unknown>, notes: string[], cards: string[]): Promise<File> {
+async function buildSyntheticApkg(
+  models: Record<string, unknown>,
+  notes: string[],
+  cards: string[],
+  mediaEntries: Record<string, Uint8Array> = {},
+): Promise<File> {
   const wasmPath = path.resolve(__dirname, '../node_modules/sql.js/dist/sql-wasm.wasm');
   const SQL = await initSqlJs({ locateFile: () => wasmPath });
   const db = new SQL.Database();
@@ -200,7 +208,12 @@ async function buildSyntheticApkg(models: Record<string, unknown>, notes: string
   cards.forEach((statement) => db.run(statement));
   const zip = new JSZip();
   zip.file('collection.anki21', db.export());
-  zip.file('media', '{}');
+  const mediaMap: Record<string, string> = {};
+  Object.entries(mediaEntries).forEach(([originalName, data], index) => {
+    mediaMap[String(index)] = originalName;
+    zip.file(String(index), data);
+  });
+  zip.file('media', JSON.stringify(mediaMap));
   db.close();
   const bytes = await zip.generateAsync({ type: 'uint8array' });
   return new File([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)], 'synthetic.apkg', { type: 'application/octet-stream' });
@@ -296,4 +309,92 @@ test('export thẻ cloze theo hợp đồng: Text = clozeText, ord = clozeIndex 
   assert.equal(Number(cardRows[0][0]), 1, 'ord trong gói xuất = clozeIndex - 1');
 
   db.close();
+});
+
+test('ép dung lượng thẻ: nén ảnh bằng bộ nén giả lập, khử bản sao trùng', { timeout: TEST_TIMEOUT }, async () => {
+  const bigImage = `data:image/jpeg;base64,${'A'.repeat(500_000)}`;
+  const smallImage = `data:image/webp;base64,${'B'.repeat(40_000)}`;
+  const result = await fitImportedCardToBudget(
+    {
+      front: `<img src="${bigImage}">voyage`,
+      back: `<img src="${bigImage}">chuyến đi biển`,
+      frontImage: bigImage,
+      backImage: bigImage,
+      frontImages: [bigImage],
+      backImages: [bigImage],
+      frontAudio: ['data:audio/mpeg;base64,AAAA'],
+      backAudio: [],
+      audioUrls: ['data:audio/mpeg;base64,AAAA'],
+    },
+    { imageCompressor: async () => smallImage },
+  );
+
+  assert.equal(result.compressedImages, 1, 'ảnh lớn phải được nén một lần cho mọi bản sao');
+  assert.equal(result.droppedImages, 0);
+  assert.ok(result.estimatedBytes <= FIRESTORE_CARD_BUDGET_BYTES, `thẻ phải vừa ngân sách: ${result.estimatedBytes}`);
+  assert.ok(result.card.front.includes(smallImage));
+  assert.deepEqual(result.card.audioUrls, [], 'audioUrls trùng frontAudio phải bị khử');
+  assert.deepEqual(result.card.frontImages, [], 'frontImages trùng frontImage phải bị khử');
+});
+
+test('import thẻ ảnh >1MB kiểu Destination: vẫn nhập được, template sạch, vừa ngân sách', { timeout: TEST_TIMEOUT }, async () => {
+  // Ảnh giả 1,2MB (dữ liệu ngẫu nhiên xác định) — lớn hơn giới hạn document
+  // Firestore nếu nhúng nguyên trạng kèm các bản sao.
+  const bigImageBytes = new Uint8Array(1_200_000);
+  let seed = 42;
+  for (let i = 0; i < bigImageBytes.length; i += 1) {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    bigImageBytes[i] = seed % 256;
+  }
+
+  const fields = [
+    'voyage',
+    '(n)',
+    'gợi ý: đi biển',
+    '<img src="ship.jpg">',
+    'a long journey, especially on a ship',
+    'chuyến đi biển dài',
+  ];
+  const noteStatement = `INSERT INTO notes VALUES (999, ${fields
+    .map((field) => `'${field.replace(/'/g, "''")}'`)
+    .join(" || char(31) || ")}, '', 4000)`;
+
+  const file = await buildSyntheticApkg(
+    {
+      4000: {
+        id: 4000, name: 'Destination', type: 0,
+        flds: [
+          { name: 'Word', ord: 0 }, { name: 'PoS1', ord: 1 }, { name: 'Hint', ord: 2 },
+          { name: 'Image', ord: 3 }, { name: 'Definition', ord: 4 }, { name: 'Meaning', ord: 5 },
+        ],
+        tmpls: [{
+          name: 'Card 1', ord: 0,
+          qfmt: '{{Image}}<div>▶ Hint</div>{{hint:Hint}}{{#PoS1}}<div>{{PoS1}}</div>{{/PoS1}}<div>{{Definition}}</div>',
+          afmt: '{{FrontSide}}<hr id=answer><div>{{Word}}</div><div>{{Meaning}}</div>',
+        }],
+      },
+    },
+    [noteStatement],
+    ['INSERT INTO cards VALUES (1, 999, 555, 0, 0, 0, 0, 0, 0, 0, 0)'],
+    { 'ship.jpg': bigImageBytes },
+  );
+
+  // inlineMaxBytes lớn để ép ảnh nhúng nguyên trạng như trường hợp lỗi thật;
+  // bước ép ngân sách phải tự xử lý phần vượt quá.
+  const decks = await importAnkiApkg(file, { inlineMaxBytes: 2_000_000 });
+  assert.equal(decks.length, 1);
+  assert.equal(decks[0].cards.length, 1, 'thẻ ảnh quá khổ vẫn phải nhập được');
+  const card = decks[0].cards[0];
+  assert.ok(
+    estimateImportedCardBytes(card) <= FIRESTORE_CARD_BUDGET_BYTES,
+    `thẻ sau khi ép phải <= ${FIRESTORE_CARD_BUDGET_BYTES} byte, thực tế ${estimateImportedCardBytes(card)}`,
+  );
+  assert.ok(!card.front.includes('{{'), `mặt trước không còn cú pháp template: ${card.front.slice(0, 200)}`);
+  assert.ok(!card.front.includes('Hint'), 'mặt trước không còn nhãn Hint');
+  assert.ok(card.front.includes('(n)'), 'loại từ vẫn hiển thị');
+  assert.ok(card.front.includes('a long journey'), 'định nghĩa vẫn hiển thị');
+  // Trong Node không có canvas để nén nên ảnh buộc phải bỏ qua kèm placeholder;
+  // trên trình duyệt ảnh sẽ được nén và giữ lại.
+  assert.equal(decks[0].droppedImageCount, 1, 'ảnh không nén được phải được đếm là đã bỏ qua');
+  assert.ok(card.front.includes('Ảnh đã bỏ qua do quá lớn'), 'mặt trước có placeholder thay ảnh');
 });
