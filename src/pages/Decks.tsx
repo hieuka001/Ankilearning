@@ -175,13 +175,15 @@ export default function Decks({ user }: DecksProps) {
       // ankiService (JSZip + sql.js) and the media uploader are only needed
       // for this handler — load them on demand instead of with the page.
       const { importAnkiApkg } = await import('../services/ankiService');
-      const { uploadAnkiMedia } = await import('../services/ankiMediaStorage');
+      const { storeMediaByHash } = await import('../lib/mediaStore');
       const ankiDecks = await importAnkiApkg(file, {
-        onLargeMedia: async (filename, data, mimeType) => {
+        // Media-by-hash: mọi audio/ảnh lưu một lần theo SHA-256, thẻ chỉ
+        // giữ tham chiếu media:// — hết trần 900KB, giữ chất lượng gốc.
+        onMedia: async (_filename, data, mimeType) => {
           try {
-            return await uploadAnkiMedia(user.uid, filename, data, mimeType);
+            return await storeMediaByHash(user.uid, data, mimeType);
           } catch (error) {
-            console.warn('Không thể tải media lên Storage:', filename, error);
+            console.warn('Không thể lưu media theo hash:', _filename, error);
             return undefined;
           }
         },

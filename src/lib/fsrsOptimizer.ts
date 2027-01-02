@@ -120,6 +120,57 @@ export function buildReviewSequences(
   return sequences;
 }
 
+export interface RevlogEntryLike {
+  cardId?: unknown;
+  rating?: unknown;
+  reviewTime?: unknown;
+}
+
+/**
+ * Build per-card sequences from the append-only revlog collection
+ * (users/{uid}/revlog, one doc per review since 2027-01-02). This is the
+ * primary optimizer input going forward; reviewHistory arrays on card
+ * docs remain the fallback for reviews recorded before revlog existed.
+ */
+export function buildSequencesFromRevlog(
+  entries: readonly (RevlogEntryLike | null | undefined)[],
+): ReviewSequence[] {
+  const byCard = new Map<string, ReviewSequenceEntry[]>();
+  entries.forEach((entry) => {
+    if (!entry || typeof entry.cardId !== 'string' || !entry.cardId) return;
+    if (typeof entry.rating !== 'string' || !VALID_RATINGS.has(entry.rating)) return;
+    if (typeof entry.reviewTime !== 'string') return;
+    if (!Number.isFinite(Date.parse(entry.reviewTime))) return;
+    const list = byCard.get(entry.cardId) || [];
+    list.push({ rating: entry.rating as SchedulerRating, reviewTime: entry.reviewTime });
+    byCard.set(entry.cardId, list);
+  });
+  const sequences: ReviewSequence[] = [];
+  byCard.forEach((reviews, cardId) => {
+    reviews.sort((a, b) => Date.parse(a.reviewTime) - Date.parse(b.reviewTime));
+    if (reviews.length >= 2) sequences.push({ cardId, reviews });
+  });
+  return sequences;
+}
+
+/** True retention + reviews/day from revlog entries (mature reviews only). */
+export function revlogStats(
+  entries: readonly (RevlogEntryLike & { previousState?: unknown })[],
+): { total: number; retention: number | null; perDay: number } {
+  const valid = entries.filter(
+    (e) => e && typeof e.rating === 'string' && VALID_RATINGS.has(e.rating)
+      && typeof e.reviewTime === 'string' && Number.isFinite(Date.parse(e.reviewTime)),
+  );
+  const mature = valid.filter((e) => e.previousState === 'review' || e.previousState === 'relearning');
+  const remembered = mature.filter((e) => e.rating !== 'again').length;
+  const days = new Set(valid.map((e) => String(e.reviewTime).slice(0, 10))).size;
+  return {
+    total: valid.length,
+    retention: mature.length > 0 ? remembered / mature.length : null,
+    perDay: days > 0 ? valid.length / days : 0,
+  };
+}
+
 /** Number of prediction samples a sequence set yields (all reviews but each card's first). */
 export function countPredictionSamples(sequences: readonly ReviewSequence[]): number {
   return sequences.reduce(

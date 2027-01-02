@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Loader2, Pause, Volume2 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
+import { isMediaRef, resolveMediaRef } from '../lib/mediaStore';
 
 interface AudioButtonProps {
   src: string;
@@ -47,7 +48,10 @@ export default function AudioButton({
     stopAudio();
     setIsLoading(true);
 
-    const audio = new Audio(src);
+    // Media-by-hash: resolve media://<hash> to a cached blob URL first.
+    const playableSrc = isMediaRef(src) ? await resolveMediaRef(src) : src;
+    if (!playableSrc) { setIsLoading(false); return; }
+    const audio = new Audio(playableSrc);
     audio.preload = 'auto';
     audioRef.current = audio;
     audio.onended = stopAudio;

@@ -72,6 +72,36 @@ service cloud.firestore {
         // delete into the create/update condition makes it always false.
         allow delete: if isOwner(userId);
       }
+      // Media-by-hash store (2027-01-02): each blob stored once per SHA-256
+      // under the owner, chunked to stay under the 1MiB doc limit. Cards
+      // reference media://<hash>. Owner-only, like the rest of user data.
+      match /media/{hash} {
+        allow read, delete: if isOwner(userId);
+        allow create, update: if isOwner(userId)
+          && incoming().hash == hash
+          && incoming().mimeType is string
+          && incoming().size is number
+          && incoming().chunkCount is number;
+        match /chunks/{chunkId} {
+          allow read, delete: if isOwner(userId);
+          allow create, update: if isOwner(userId)
+            && incoming().data is string
+            && incoming().data.size() <= 700000;
+        }
+      }
+      // Revlog (2027-01-02): append-only review history, one doc per review,
+      // feeding stats + FSRS optimizer. Owner reads; create-only writes so
+      // history can never be rewritten (undo deletes its own entry).
+      match /revlog/{logId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId)
+          && incoming().userId == userId
+          && incoming().cardId is string
+          && incoming().rating is string
+          && incoming().reviewTime is string;
+        allow update: if false;
+        allow delete: if isOwner(userId);
+      }
       match /notifications/{notificationId} {
         allow read: if isOwner(userId);
         allow create, update: if isOwner(userId)

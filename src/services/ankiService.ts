@@ -133,6 +133,14 @@ export type AnkiImageCompressor = (
 export interface AnkiImportOptions {
   inlineMaxBytes?: number;
   onLargeMedia?: (filename: string, data: Uint8Array, mimeType: string) => Promise<string | undefined>;
+  /**
+   * Media-by-hash store (2027-01-02): when provided, EVERY media file is
+   * externalized through this callback and the card keeps only the returned
+   * reference (media://<hash>) — no inline base64, no 900KB budget squeeze,
+   * original audio/image quality kept. Returning undefined falls back to
+   * the legacy inline/budget path for that file.
+   */
+  onMedia?: (filename: string, data: Uint8Array, mimeType: string) => Promise<string | undefined>;
   /** noteId đã tồn tại ở đích đến — note thuộc nhóm này sẽ bị bỏ qua khi import. */
   existingNoteIds?: Set<string>;
   /** Ngân sách byte cho một thẻ (mặc định FIRESTORE_CARD_BUDGET_BYTES). */
@@ -774,6 +782,12 @@ async function resolveEmbeddedMedia(
 
     const data = await file.async('uint8array');
     const mimeType = getMimeType(normalized);
+
+    // Media-by-hash: externalize everything, keep original quality.
+    if (options.onMedia) {
+      const stored = await options.onMedia(normalized, data, mimeType).catch(() => undefined);
+      if (stored) return stored;
+    }
 
     if (data.byteLength > inlineMaxBytes && options.onLargeMedia) {
       const uploaded = await options.onLargeMedia(normalized, data, mimeType);

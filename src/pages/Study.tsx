@@ -858,6 +858,9 @@ export default function Study({ user, profile }: StudyProps) {
             await deleteDoc(
               doc(db, `decks/${restoredDeckId}/cards`, restored.id, 'reviews', snapshot.historyEntry.id),
             ).catch(() => undefined);
+            await deleteDoc(
+              doc(db, 'users', user.uid, 'revlog', snapshot.historyEntry.id),
+            ).catch(() => undefined);
           } else {
             await setDoc(doc(db, `users/${user.uid}/cardProgress`, progressDocId(restoredDeckId, restored.id)), {
               ...restoreUpdate,
@@ -867,6 +870,9 @@ export default function Study({ user, profile }: StudyProps) {
               cardId: restored.id,
               sourceDeckOwnerId: restored.ownerId || deck?.ownerId || '',
             }, { merge: true });
+            await deleteDoc(
+              doc(db, 'users', user.uid, 'revlog', snapshot.historyEntry.id),
+            ).catch(() => undefined);
           }
         } catch (syncError) {
           console.warn('Undo server correction failed.', syncError);

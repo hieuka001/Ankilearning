@@ -52,6 +52,8 @@ import {
 import { fetchDeckCardsCached, getDeckCacheSignature } from '../lib/deckAnalytics';
 import {
   buildReviewSequences,
+  buildSequencesFromRevlog,
+  revlogStats,
   countPredictionSamples,
   countReviews,
   MIN_OPTIMIZATION_SAMPLES,
@@ -240,7 +242,7 @@ export default function Settings({ user, profile, onLogout }: SettingsProps) {
   // Dữ liệu ôn chỉ tải khi user bấm "Kiểm tra dữ liệu ôn" — không tải sẵn.
   // Bộ trọng số tối ưu được gắn vào một "override" chờ lưu cùng nút
   // "Lưu cấu hình" của mục thuật toán (đúng luồng draft/lưu hiện hữu).
-  const [fsrsData, setFsrsData] = useState<{ reviews: number; samples: number } | null>(null);
+  const [fsrsData, setFsrsData] = useState<{ reviews: number; samples: number; retention?: number | null; perDay?: number } | null>(null);
   const [isLoadingFsrsData, setIsLoadingFsrsData] = useState(false);
   const fsrsSequencesRef = useRef<ReviewSequence[] | null>(null);
   const [isOptimizingFsrs, setIsOptimizingFsrs] = useState(false);
@@ -544,11 +546,30 @@ export default function Settings({ user, profile, onLogout }: SettingsProps) {
         sources.push({ id: progressDoc.id, ...(progressDoc.data() as object) });
       });
 
-      const sequences = buildReviewSequences(sources);
+      // Revlog (append-only, from 2027-01-02) is the primary source;
+      // card reviewHistory covers reviews recorded before it existed.
+      // Merge per card, preferring the longer sequence to avoid doubles.
+      let revlogEntries: Array<Record<string, unknown>> = [];
+      try {
+        const revlogSnap = await getDocs(collection(db, `users/${user.uid}/revlog`));
+        revlogEntries = revlogSnap.docs.map((d) => d.data() as Record<string, unknown>);
+      } catch { /* revlog chưa có -> dùng reviewHistory như cũ */ }
+      const fromRevlog = buildSequencesFromRevlog(revlogEntries);
+      const fromHistory = buildReviewSequences(sources);
+      const merged = new Map<string, typeof fromRevlog[number]>();
+      [...fromHistory, ...fromRevlog].forEach((seq) => {
+        const key = seq.cardId || Math.random().toString(36);
+        const prev = merged.get(key);
+        if (!prev || seq.reviews.length > prev.reviews.length) merged.set(key, seq);
+      });
+      const sequences = Array.from(merged.values());
       fsrsSequencesRef.current = sequences;
+      const stats = revlogStats(revlogEntries);
       setFsrsData({
         reviews: countReviews(sequences),
         samples: countPredictionSamples(sequences),
+        retention: stats.retention,
+        perDay: stats.perDay,
       });
       setFsrsOptimizeResult(null);
     } catch {
@@ -608,6 +629,47 @@ export default function Settings({ user, profile, onLogout }: SettingsProps) {
     setFsrsWeightsOverride({ weights: null });
     setFsrsOptimizeResult(null);
     toast.success('Sẽ trở về tham số FSRS mặc định khi bạn bấm "Lưu cấu hình".');
+  };
+
+  const [isMigratingMedia, setIsMigratingMedia] = useState(false);
+  const handleMigrateMedia = async () => {
+    if (!user || isMigratingMedia) return;
+    setIsMigratingMedia(true);
+    const toastId = toast.loading('Đang chuyển media sang kho theo hash...');
+    try {
+      const { externalizeEmbeddedMedia, storeMediaByHash } = await import('../lib/mediaStore');
+      const decksSnap = await getDocs(query(collection(db, 'decks'), where('ownerId', '==', user.uid)));
+      let scanned = 0;
+      let changed = 0;
+      let blobs = 0;
+      for (const deckDoc of decksSnap.docs) {
+        const cardsSnap = await getDocs(collection(db, 'decks', deckDoc.id, 'cards'));
+        for (const cardDoc of cardsSnap.docs) {
+          scanned += 1;
+          const data = cardDoc.data() as Record<string, unknown>;
+          if (!JSON.stringify(data).includes('data:image/') && !JSON.stringify(data).includes('data:audio/')) continue;
+          const { record, externalized } = await externalizeEmbeddedMedia(
+            data,
+            (bytes, mime) => storeMediaByHash(user.uid, bytes, mime),
+          );
+          if (externalized > 0) {
+            await updateDoc(doc(db, 'decks', deckDoc.id, 'cards', cardDoc.id), record);
+            changed += 1;
+            blobs += externalized;
+          }
+        }
+      }
+      toast.success(
+        changed > 0
+          ? `Đã chuyển ${blobs} file media của ${changed} thẻ sang kho theo hash (quét ${scanned} thẻ). Thẻ nhẹ hơn, media trùng chỉ lưu một bản.`
+          : `Đã quét ${scanned} thẻ — không còn media nhúng cần chuyển.`,
+        { id: toastId, duration: 8000 },
+      );
+    } catch {
+      toast.error('Chưa chuyển được media. Kiểm tra mạng rồi thử lại — thẻ cũ vẫn dùng bình thường.', { id: toastId });
+    } finally {
+      setIsMigratingMedia(false);
+    }
   };
 
   const handleSaveReminder = async () => {
@@ -1200,6 +1262,17 @@ export default function Settings({ user, profile, onLogout }: SettingsProps) {
         </div>
 
         <div className="mt-5 rounded-lg border border-zinc-200 bg-zinc-50/80 p-4 dark:border-white/10 dark:bg-white/[0.04]">
+          <p className="text-sm font-semibold text-zinc-950 dark:text-white">Kho media theo hash</p>
+          <p className="mt-1 text-sm leading-6 text-zinc-500 dark:text-zinc-400">
+            Audio/ảnh lưu một lần theo mã nội dung, thẻ chỉ giữ tham chiếu — hết giới hạn 900KB/thẻ,
+            bộ lớn như Destination giữ trọn media gốc. Thẻ nhập mới tự dùng kho này; thẻ cũ bấm nút dưới để chuyển dần.
+          </p>
+          <Button type="button" variant="outline" className="mt-3" disabled={isMigratingMedia} onClick={handleMigrateMedia}>
+            {isMigratingMedia ? 'Đang chuyển...' : 'Chuyển media thẻ cũ sang kho hash'}
+          </Button>
+        </div>
+
+        <div className="mt-5 rounded-lg border border-zinc-200 bg-zinc-50/80 p-4 dark:border-white/10 dark:bg-white/[0.04]">
           <div className="flex items-start gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
               <Sparkles className="h-4 w-4" />
@@ -1243,6 +1316,12 @@ export default function Settings({ user, profile, onLogout }: SettingsProps) {
               <p className="text-zinc-600 dark:text-zinc-300">
                 Lịch sử ôn dùng được: <span className="font-semibold">{fsrsData.reviews.toLocaleString('vi-VN')} lượt ôn</span>
                 {' '}· <span className="font-semibold">{fsrsData.samples.toLocaleString('vi-VN')} mẫu dự đoán</span>
+                {typeof fsrsData.retention === 'number' && (
+                  <> · nhớ thật <span className="font-semibold">{Math.round(fsrsData.retention * 100)}%</span></>
+                )}
+                {!!fsrsData.perDay && (
+                  <> · <span className="font-semibold">{Math.round(fsrsData.perDay)}</span> lượt/ngày</>
+                )}
                 {fsrsData.samples < MIN_OPTIMIZATION_SAMPLES
                   ? ` — chưa đủ để tối ưu (cần tối thiểu ${MIN_OPTIMIZATION_SAMPLES} mẫu như Anki). Hãy ôn thêm rồi thử lại.`
                   : ' — đủ điều kiện tối ưu.'}

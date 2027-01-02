@@ -52,7 +52,19 @@ function scheduleFlush() {
  * owner reviews write the card document AND its review log (2 ops);
  * progress reviews for other people's decks write one document (1 op).
  */
+// +1 op for the append-only revlog entry written with every review.
 const recordOpCount = (record: ReviewQueueRecord) => (record.isOwnerReview ? 2 : 1);
+
+/** Revlog doc (users/{uid}/revlog/{id}) — full review history for stats/optimizer. */
+function applyRevlog(batch: WriteBatch, record: ReviewQueueRecord) {
+  const revlogRef = doc(db, 'users', record.userId, 'revlog', record.historyEntry.id);
+  batch.set(revlogRef, {
+    ...record.historyEntry,
+    userId: record.userId,
+    deckId: record.deckId,
+    cardId: record.cardId,
+  });
+}
 
 function applyRecord(batch: WriteBatch, record: ReviewQueueRecord) {
   if (record.isOwnerReview) {
@@ -75,6 +87,23 @@ function applyRecord(batch: WriteBatch, record: ReviewQueueRecord) {
       sourceDeckOwnerId: record.sourceDeckOwnerId,
       reviewHistory: arrayUnion(record.historyEntry),
     }, { merge: true });
+  }
+}
+
+/**
+ * Revlog is written in its OWN best-effort batch after the main review
+ * batch commits: until the new firestore.rules (users/{uid}/revlog) are
+ * published, a revlog denial must never block/dead-letter review sync.
+ */
+async function writeRevlogBestEffort(records: ReviewQueueRecord[]) {
+  try {
+    for (let start = 0; start < records.length; start += 400) {
+      const batch = writeBatch(db);
+      records.slice(start, start + 400).forEach((record) => applyRevlog(batch, record));
+      await batch.commit();
+    }
+  } catch (error) {
+    console.warn('Revlog write skipped (rules may not be published yet).', error);
   }
 }
 
@@ -193,6 +222,7 @@ export async function flushReviewQueue(userId?: string) {
     }
 
     if (syncedIds.length > 0) {
+      await writeRevlogBestEffort(syncedRecords);
       await markReviewResultsSynced(syncedIds);
 
       // Report real reviewed/correct counts from the records that actually synced.

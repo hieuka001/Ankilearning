@@ -18,6 +18,7 @@ import { checkTypeAnswer } from '../lib/typeAnswer';
 import { parseOcclusion } from '../lib/occlusion';
 import OcclusionCard from '../components/OcclusionCard';
 import VoiceCompare from '../components/VoiceCompare';
+import { useResolvedMediaHtml, useResolvedMediaSrc } from '../lib/useMedia';
 
 interface RatingPreview {
   rating: SchedulerRating;
@@ -164,6 +165,10 @@ const reviewSanitizeConfig = {
     'alt', 'aria-label', 'class', 'colspan', 'controls', 'hidden', 'href', 'lang', 'rowspan',
     'src', 'title',
   ],
+  // Media-by-hash refs (media://<sha256>) must survive sanitizing; they are
+  // resolved to blob URLs right after. Everything else keeps DOMPurify's
+  // default safe schemes.
+  ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel|callto|sms|cid|xmpp|matrix):|media:\/\/[a-f0-9]{64}|[^a-z]|[a-z+.-]+(?:[^a-z+.:-]|$))/i,
 };
 
 function sanitizeReviewHtml(rawContent: string) {
@@ -305,6 +310,7 @@ function ReviewImage({
   onZoom: (src: string) => void;
   tabIndex?: number;
 }) {
+  const resolvedSrc = useResolvedMediaSrc(src);
   if (!src) return null;
   return (
     <button
@@ -316,11 +322,11 @@ function ReviewImage({
       className="mx-auto block max-w-full overflow-hidden rounded-xl border border-zinc-200 bg-zinc-50 dark:border-white/10 dark:bg-white/5"
       onClick={(event) => {
         event.stopPropagation();
-        onZoom(src);
+        if (resolvedSrc) onZoom(resolvedSrc);
       }}
     >
       <img
-        src={src}
+        src={resolvedSrc}
         alt={alt}
         loading="lazy"
         decoding="async"
@@ -407,19 +413,23 @@ export const ReviewCard = memo(function ReviewCard({
       return !v;
     });
   }, []);
-  const frontHtml = useMemo(
+  const frontHtmlRaw = useMemo(
     () => sanitizeReviewHtml(removeHintFromHtml(contentForSide(card, false), cardHint)),
     [card, cardHint],
   );
-  const backHtml = useMemo(
+  const backHtmlRaw = useMemo(
     () => (hasFlipped ? sanitizeReviewHtml(contentForSide(card, true)) : ''),
     [card, hasFlipped],
   );
+  // Media-by-hash: media:// refs inside HTML -> cached blob URLs.
+  const frontHtml = useResolvedMediaHtml(frontHtmlRaw, card.ownerId);
+  const backHtml = useResolvedMediaHtml(backHtmlRaw, card.ownerId);
   const typeChip = cardTypeChipLabel(card);
   // Che ảnh (image occlusion): dữ liệu vùng che lưu ở card.occlusion,
   // ảnh ở imageUrl/frontImages (hoặc kèm trong dữ liệu khi nhập Anki gốc).
   const occlusion = useMemo(() => parseOcclusion(card.occlusion), [card.occlusion]);
-  const occlusionImage = occlusion?.image || card.imageUrl || card.frontImages?.[0] || '';
+  const occlusionImageRaw = occlusion?.image || card.imageUrl || card.frontImages?.[0] || '';
+  const occlusionImage = useResolvedMediaSrc(occlusionImageRaw || undefined, card.ownerId) || '';
   const isOcclusion = Boolean(occlusion && occlusion.rects.length > 0 && occlusionImage);
   const [voiceOpen, setVoiceOpen] = useState(false);
   useEffect(() => { setVoiceOpen(false); }, [card.id]);
