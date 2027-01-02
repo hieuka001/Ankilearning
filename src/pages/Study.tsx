@@ -41,6 +41,7 @@ import { enqueueReviewSync, flushReviewQueue, progressDocId } from '../review/fi
 import { cacheCards, getCachedCards, localDB, upsertCachedCard } from '../review/localDB';
 import { useScheduler } from '../review/useScheduler';
 import { speakText } from '../lib/tts';
+import { decodeCustomStudyParams, selectCustomStudyCards } from '../lib/customStudy';
 
 interface StudyProps {
   user: User | null;
@@ -215,6 +216,12 @@ export default function Study({ user, profile }: StudyProps) {
   }, [decksParam, deckId]);
   const isMergedStudy = studyDeckIds.length > 1;
   const studyDeckKey = studyDeckIds.join(',');
+  // Học tuỳ chỉnh kiểu Anki (filtered deck): ?custom=1&q=...&limit=...&resched=0
+  const customParams = searchParams.get('custom') === '1'
+    ? decodeCustomStudyParams(searchParams.toString())
+    : null;
+  const customKey = customParams ? JSON.stringify(customParams) : '';
+  const practiceOnly = Boolean(customParams && !customParams.reschedule);
   const [deck, setDeck] = useState<Deck | null>(null);
   const [cards, setCardsState] = useState<Flashcard[]>([]);
   const [currentIndex, setCurrentIndexState] = useState(0);
@@ -512,6 +519,27 @@ export default function Study({ user, profile }: StudyProps) {
           : globalScheduler;
         const currentTime = new Date();
 
+        if (customParams) {
+          const deckNameById: Record<string, string> = {};
+          deckById.forEach((d, id) => { deckNameById[id] = d.name; });
+          const selected = selectCustomStudyCards(allCards, customParams, {
+            deckNameById,
+            isDue: (card) => {
+              const s = normalizeCardSchedule(card, currentTime);
+              return !s.suspended && new Date(s.dueDate || card.nextReview || 0) <= currentTime;
+            },
+            isBuried: (card) => isCardBuried(card, currentTime),
+            now: currentTime,
+          });
+          if (selected.length > 0) {
+            beginSession(selected);
+            return;
+          }
+          setCards([]);
+          setLoadState('no-due');
+          return;
+        }
+
         if (reviewAllRef.current) {
           const studyableCards = allCards.filter((card) => {
             const schedule = normalizeCardSchedule(card, currentTime);
@@ -579,7 +607,8 @@ export default function Study({ user, profile }: StudyProps) {
     return () => {
       cancelled = true;
     };
-  }, [beginSession, deckId, navigate, reloadKey, setCards, studyDeckKey, user]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [beginSession, deckId, navigate, reloadKey, setCards, studyDeckKey, user, customKey]);
 
   const finishSession = useCallback(async (finalStats: { reviewed: number; correct: number }) => {
     finishStatsRef.current = finalStats;
@@ -671,6 +700,27 @@ export default function Study({ user, profile }: StudyProps) {
     if (isRating || !currentCard || !user || !deckId) return;
     setIsRating(true);
 
+    // Học tuỳ chỉnh chế độ luyện tập (reschedule tắt): chỉ đếm đúng/sai
+    // trong phiên, TUYỆT ĐỐI không ghi lịch FSRS/hàng đợi đồng bộ.
+    if (practiceOnly) {
+      const isCorrect = rating !== 'again';
+      const nextStats = {
+        reviewed: sessionStatsRef.current.reviewed + 1,
+        correct: sessionStatsRef.current.correct + (isCorrect ? 1 : 0),
+      };
+      ratingCountsRef.current = {
+        ...ratingCountsRef.current,
+        [rating]: ratingCountsRef.current[rating] + 1,
+      };
+      sessionStatsRef.current = nextStats;
+      setSessionStats(nextStats);
+      setIsFlipped(false);
+      playSound(isCorrect ? 'correct' : 'wrong', settings.volume);
+      advanceCard(nextStats);
+      window.setTimeout(() => setIsRating(false), 180);
+      return;
+    }
+
     const reviewTime = new Date();
     const { schedulerUpdate, historyEntry, leech } = reviewCard(currentCard, rating, reviewTime);
     const isCorrect = rating !== 'again';
@@ -744,7 +794,7 @@ export default function Study({ user, profile }: StudyProps) {
       // theo currentIndex), nên timeout này chỉ là lưới an toàn.
       setIsRating(false);
     }, 180);
-  }, [advanceCard, currentCard, deck?.ownerId, deckId, isRating, reviewCard, setCards, settings.volume, user]);
+  }, [advanceCard, currentCard, deck?.ownerId, deckId, isRating, practiceOnly, reviewCard, setCards, settings.volume, user]);
 
   const handleUndo = useCallback(async () => {
     if (isRating || !undoSnapshot || !user || !deckId) return;
@@ -1135,6 +1185,11 @@ export default function Study({ user, profile }: StudyProps) {
 
   return (
     <div className="focus-study-active focus-study-shell">
+      {customParams && (
+        <p className="mx-auto mt-3 w-fit rounded-full bg-emerald-100 px-4 py-1.5 text-xs font-bold text-emerald-800 dark:bg-emerald-500/15 dark:text-emerald-200">
+          Học tuỳ chỉnh{practiceOnly ? ' · Luyện tập — không đổi lịch ôn' : ' · Tính vào lịch ôn'}
+        </p>
+      )}
       <ReviewCard
         key={currentCard.id}
         card={currentCard}

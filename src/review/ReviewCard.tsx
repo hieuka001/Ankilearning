@@ -15,6 +15,9 @@ import { useGestureSwipe } from './useGestureSwipe';
 import { clozeToPlainText, parseClozeText, renderClozeBack, renderClozeFront } from './cloze';
 import { cleanAnkiTemplateSyntax, extractCardHint, removeHintFromHtml } from '../lib/ankiContent';
 import { checkTypeAnswer } from '../lib/typeAnswer';
+import { parseOcclusion } from '../lib/occlusion';
+import OcclusionCard from '../components/OcclusionCard';
+import VoiceCompare from '../components/VoiceCompare';
 
 interface RatingPreview {
   rating: SchedulerRating;
@@ -211,7 +214,7 @@ function sanitizeReviewHtml(rawContent: string) {
  * file compiling regardless of the order the model workstream lands in.
  */
 type ClozeCardFields = {
-  cardType?: 'basic' | 'reversed' | 'cloze';
+  cardType?: 'basic' | 'reversed' | 'cloze' | 'occlusion';
   clozeText?: string;
   clozeIndex?: number;
 };
@@ -238,6 +241,7 @@ function cardTypeChipLabel(card: Flashcard): string | null {
   const { cardType } = clozeFieldsOf(card);
   if (cardType === 'cloze' || card.type === 'cloze') return 'Cloze';
   if (cardType === 'reversed') return 'Đảo ngược';
+  if ((card as Flashcard).cardType === 'occlusion') return 'Che ảnh';
   return null;
 }
 
@@ -412,6 +416,13 @@ export const ReviewCard = memo(function ReviewCard({
     [card, hasFlipped],
   );
   const typeChip = cardTypeChipLabel(card);
+  // Che ảnh (image occlusion): dữ liệu vùng che lưu ở card.occlusion,
+  // ảnh ở imageUrl/frontImages (hoặc kèm trong dữ liệu khi nhập Anki gốc).
+  const occlusion = useMemo(() => parseOcclusion(card.occlusion), [card.occlusion]);
+  const occlusionImage = occlusion?.image || card.imageUrl || card.frontImages?.[0] || '';
+  const isOcclusion = Boolean(occlusion && occlusion.rects.length > 0 && occlusionImage);
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  useEffect(() => { setVoiceOpen(false); }, [card.id]);
   // MathJax/LaTeX: chỉ tải khi thẻ thật sự chứa công thức.
   useEffect(() => {
     const html = frontHtml + backHtml;
@@ -574,7 +585,20 @@ export const ReviewCard = memo(function ReviewCard({
                     className="review-card-scroll review-card-html flex-1 overflow-y-auto overflow-x-hidden px-5 py-5 text-center"
                     onClick={handleHtmlClick}
                   >
-                    {sideImages.map((src) => (
+                    {isOcclusion && occlusion && (
+                      <div data-no-card-swipe="true" onClick={(e) => e.stopPropagation()}>
+                        <OcclusionCard
+                          imageSrc={occlusionImage}
+                          rects={occlusion.rects}
+                          activeId={occlusion.activeId}
+                          revealed={sideFlipped}
+                          header={sideFlipped ? undefined : occlusion.header}
+                          footer={sideFlipped ? occlusion.footer : undefined}
+                          onReveal={sideFlipped ? undefined : onFlip}
+                        />
+                      </div>
+                    )}
+                    {!isOcclusion && sideImages.map((src) => (
                       <ReviewImage
                         key={src}
                         src={src}
@@ -632,7 +656,7 @@ export const ReviewCard = memo(function ReviewCard({
                     )}
                     <div
                       className="mt-4 text-lg font-semibold leading-8"
-                      dangerouslySetInnerHTML={{ __html: sideHtml }}
+                      dangerouslySetInnerHTML={{ __html: isOcclusion ? sideHtml.replace(/<figure>[\s\S]*?<\/figure>|<img\b[^>]*>/gi, '') : sideHtml }}
                     />
                   </div>
                 </div>
@@ -677,6 +701,22 @@ export const ReviewCard = memo(function ReviewCard({
           );
         })()}
       </div>
+
+      {isFlipped && (
+        <div className="w-full max-w-[420px]">
+          <button type="button" onClick={() => setVoiceOpen((v) => !v)}
+            className="mb-2 rounded-full border border-zinc-200 px-3 py-1.5 text-xs font-semibold text-zinc-500 dark:border-white/10 dark:text-zinc-400">
+            Luyện phát âm: {voiceOpen ? 'Đóng' : 'Ghi âm so sánh'}
+          </button>
+          {voiceOpen && (
+            <VoiceCompare
+              key={card.id}
+              originalAudioSrc={(card.backAudio || [])[0] || (card.frontAudio || [])[0] || (card.audioUrls || [])[0]}
+              ttsText={speakTextForSide(card, true).replace(/<[^>]*>/g, ' ').trim()}
+            />
+          )}
+        </div>
+      )}
 
       <p className="w-full max-w-[420px] text-center text-[11px] leading-4 text-zinc-400 dark:text-zinc-500">
         Vuốt trái: Quên · Vuốt phải: Dễ · Phím 1–4 để chấm · Space để lật thẻ · U để hoàn tác

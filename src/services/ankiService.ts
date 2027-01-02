@@ -2,7 +2,10 @@ import JSZip from 'jszip';
 import initSqlJs from 'sql.js';
 import { decompress } from 'fzstd';
 import { clozeToPlainText } from '../review/cloze';
-import { cleanAnkiTemplateSyntax } from '../lib/ankiContent';
+import { applyFieldFilters, cleanAnkiTemplateSyntax } from '../lib/ankiContent';
+import {
+  occlusionToClozeField, parseAnkiOcclusionField, parseOcclusion, serializeOcclusion,
+} from '../lib/occlusion';
 
 const DEFAULT_INLINE_MAX_BYTES = 256 * 1024;
 
@@ -81,7 +84,9 @@ export interface AnkiCard {
   back: string;
   type?: 'basic' | 'cloze';
   /** Loại ghi chú theo hợp đồng đợt 1A (thiếu = 'basic'). */
-  cardType?: 'basic' | 'reversed' | 'cloze';
+  cardType?: 'basic' | 'reversed' | 'cloze' | 'occlusion';
+  /** Che ảnh: JSON vùng che (src/lib/occlusion.ts), ảnh ở frontImage. */
+  occlusion?: string;
   /** Văn bản cloze gốc (đã làm sạch HTML/media, giữ {{cN::...}}) — chỉ khi cardType='cloze' từ model Cloze thật. */
   clozeText?: string;
   /** Chỉ số cloze thẻ này kiểm tra (= ord của thẻ Anki + 1) — chỉ khi cardType='cloze' từ model Cloze thật. */
@@ -1073,47 +1078,23 @@ function buildFieldMap(fieldNames: string[], fieldValues: string[]): Record<stri
 }
 
 function renderAnkiTemplate(template: string, fieldMap: Record<string, string>, frontSideHtml = ''): string {
-  let result = template.replace(/\{\{FrontSide\}\}/gi, frontSideHtml);
-
-  // Điều kiện lồng nhau ({{#A}}{{#B}}...{{/B}}{{/A}}) cần nhiều vòng:
-  // mỗi vòng xử lý các khối trong cùng trước, tới khi không còn thay đổi.
-  for (let round = 0; round < 10; round += 1) {
-    const before = result;
-    result = result.replace(/\{\{#([^}]+)\}\}([\s\S]*?)\{\{\/\1\}\}/gi, (_, field, content) => {
-      const key = String(field).trim().replace(/^(type|cloze|hint):/i, '');
-      const value = fieldMap[key] ?? fieldMap[String(field).trim()] ?? '';
-      return value.trim() ? content : '';
-    });
-    result = result.replace(/\{\{\^([^}]+)\}\}([\s\S]*?)\{\{\/\1\}\}/gi, (_, field, content) => {
-      const key = String(field).trim();
-      const value = fieldMap[key] ?? '';
-      return value.trim() ? '' : content;
-    });
-    if (result === before) break;
-  }
-
   // {{hint:Field}} KHÔNG in thẳng vào mặt thẻ: gợi ý được tách riêng
   // (card.hint) và chỉ hiện khi người học bấm "Hiện gợi ý".
-  result = result.replace(/\{\{hint:([^}]+)\}\}/gi, '');
-
-  result = result.replace(/\{\{(?:type|cloze):([^}]+)\}\}/gi, (_, fieldName) => {
-    const key = String(fieldName).trim();
-    return fieldMap[key] ?? '';
+  const withoutHint = template.replace(/\{\{hint:[^{}]+\}\}/gi, '');
+  // Bộ lọc trường nâng cao (text/furigana/kana/kanji/cloze-only/tts/điều
+  // kiện thật/unknown-filter) do applyFieldFilters xử lý một lượt.
+  let result = applyFieldFilters(withoutHint, {
+    ...fieldMap,
+    FrontSide: frontSideHtml,
+    Tags: '', Deck: '', Subdeck: '', Type: '', Card: '', CardFlag: '',
   });
-
-  // {{{Field}}} (ba ngoặc, chèn HTML thô) phải xử lý trước {{Field}},
-  // nếu không sẽ sót một dấu } trên thẻ (bộ Destination dùng {{{PoS1}}}).
-  result = result.replace(/\{\{\{([^{}]+)\}\}\}/g, (_, fieldName) => {
-    const key = String(fieldName).trim();
-    return fieldMap[key] ?? '';
-  });
-
-  result = result.replace(/\{\{([^#/}][^}]*)\}\}/g, (_, fieldName) => {
-    const key = String(fieldName).trim();
-    if (['Tags', 'Deck', 'Subdeck', 'Type', 'Card', 'CardFlag'].includes(key)) return '';
-    return fieldMap[key] ?? '';
-  });
-
+  // Marker gõ đáp án -> giá trị trường (UI gõ đáp án của app tự chấm);
+  // marker TTS -> bỏ (nút loa đám mây trên thẻ đảm nhiệm việc đọc).
+  result = result
+    .replace(/<span class="anki-type-answer" data-field="([^"]*)"[^>]*><\/span>/gi,
+      (_, field) => fieldMap[field] ?? '')
+    .replace(/<span class="anki-tts"[^>]*><\/span>/gi, '')
+    .replace(/<span class="anki-hint"[^>]*>[\s\S]*?<\/span>/gi, '');
   // Cú pháp template có thể nằm ngay trong giá trị trường (bộ Destination
   // B1&2 để lộ {{#PoS1}} (n) {{/PoS1}} và nhãn "▶ Hint" trên thẻ) — dọn
   // lần cuối trước khi lưu, giữ nguyên cloze {{cN::...}} cho tầng hiển thị.
@@ -1590,13 +1571,36 @@ export async function importAnkiApkg(file: File, options: AnkiImportOptions = {}
       lapses: Number(row[12] || 0),
     }, collectionCrt);
 
+    // Che ảnh gốc Anki (Image Occlusion): trường Occlusion chứa
+    // {{cN::image-occlusion:rect:...}}, trường Image chứa <img>, Header/
+    // Footer là chữ phụ. Mỗi dòng thẻ Anki ứng với một chỉ số cloze.
+    const occlusionRects = fieldValues.flatMap((value) => parseAnkiOcclusionField(value));
+    const isOcclusion = occlusionRects.length > 0
+      || /image occlusion/i.test(model.name);
+    const occlusionField = (name: string) => {
+      const idx = fieldNames.findIndex((n) => n.toLowerCase() === name);
+      return idx >= 0 ? stripHtmlToPlainText(fieldValues[idx] || '').trim() : '';
+    };
+    const occlusionData = isOcclusion && occlusionRects.length > 0
+      ? serializeOcclusion({
+          rects: occlusionRects,
+          activeId: (occlusionRects.find((r) => r.clozeIndex === templateOrd + 1) || occlusionRects[0]).id,
+          ...(occlusionField('header') ? { header: occlusionField('header') } : {}),
+          ...((occlusionField('footer') || occlusionField('back extra'))
+            ? { footer: occlusionField('footer') || occlusionField('back extra') }
+            : {}),
+        })
+      : undefined;
+
     const card: AnkiCard = {
       front: contractCloze ? contractCloze.plainText : (isCloze ? frontProcessed.html : (frontProcessed.html.trim() ? frontProcessed.html : frontProcessed.plainText)),
       back: contractCloze ? contractCloze.plainText : backHtml,
-      type: isCloze ? 'cloze' : 'basic',
-      ...(contractCloze
-        ? { cardType: 'cloze' as const, clozeText: contractCloze.clozeText, clozeIndex: contractCloze.clozeIndex }
-        : {}),
+      type: isCloze && !occlusionData ? 'cloze' : 'basic',
+      ...(occlusionData
+        ? { cardType: 'occlusion' as const, occlusion: occlusionData }
+        : contractCloze
+          ? { cardType: 'cloze' as const, clozeText: contractCloze.clozeText, clozeIndex: contractCloze.clozeIndex }
+          : {}),
       noteId,
       frontImage: frontProcessed.imageUrls[0] || '',
       backImage: backImageUrls[0] || '',
@@ -1995,6 +1999,7 @@ export async function exportAnkiApkgDetailed(deckName: string, cards: AnkiCard[]
   const deckId = Date.now();
   const modelId = Date.now() + 1;
   const clozeModelId = Date.now() + 2;
+  const occlusionModelId = Date.now() + 3;
 
   const fieldDef = (name: string, ord: number) => ({
     name, ord, sticky: false, rtl: false, font: 'Arial Unicode MS', size: 20,
@@ -2036,6 +2041,27 @@ export async function exportAnkiApkgDetailed(deckName: string, cards: AnkiCard[]
       flds: [fieldDef('Text', 0), fieldDef('Back Extra', 1)],
       css: '.card { font-family: "Noto Sans SC", "Arial Unicode MS", sans-serif; font-size: 20px; text-align: center; color: black; background-color: white; }\n.cloze { font-weight: bold; color: blue; }',
     },
+    [occlusionModelId]: {
+      id: occlusionModelId,
+      name: 'Image Occlusion',
+      type: 1,
+      mod: now,
+      usn: -1,
+      sortf: 0,
+      did: deckId,
+      tmpls: [{
+        name: 'Image Occlusion',
+        ord: 0,
+        qfmt: '{{Header}}<br>{{cloze:Occlusion}}{{Image}}',
+        afmt: '{{Header}}<br>{{cloze:Occlusion}}{{Image}}<br>{{Footer}}',
+        did: null,
+      }],
+      flds: [
+        fieldDef('Occlusion', 0), fieldDef('Image', 1), fieldDef('Header', 2),
+        fieldDef('Back Extra', 3), fieldDef('Footer', 4),
+      ],
+      css: '.card { font-family: "Arial Unicode MS", sans-serif; font-size: 20px; text-align: center; color: black; background-color: white; }',
+    },
   });
 
   const decks = JSON.stringify({
@@ -2059,7 +2085,24 @@ export async function exportAnkiApkgDetailed(deckName: string, cards: AnkiCard[]
     let flds: string;
     let mid: number;
     let ord = 0;
-    if (isContractCloze) {
+    const occlusionParsed = card.occlusion ? parseOcclusion(card.occlusion) : null;
+    if (occlusionParsed && occlusionParsed.rects.length > 0) {
+      // Che ảnh: xuất đúng cú pháp Anki gốc để Anki desktop đọc được.
+      mid = occlusionModelId;
+      const imageEntry = card.frontImage ? collected.byUrl.get(card.frontImage) : undefined;
+      const imageField = imageEntry
+        ? `<img src="${imageEntry.originalName}">`
+        : (fields.front.match(/<img\b[^>]*>/i)?.[0] || '');
+      flds = [
+        occlusionToClozeField(occlusionParsed),
+        imageField,
+        occlusionParsed.header || '',
+        '',
+        occlusionParsed.footer || '',
+      ].join('\x1f');
+      const activeIndex = occlusionParsed.rects.findIndex((r) => r.id === occlusionParsed.activeId);
+      ord = Math.max(0, activeIndex);
+    } else if (isContractCloze) {
       // Thẻ cloze theo hợp đồng đợt 1A: trường Text là clozeText gốc (giữ
       // nguyên {{cN::...}}), ord suy từ clozeIndex. front/back của thẻ chỉ là
       // bản văn bản thường nên Back Extra chỉ ghi khi mặt sau còn mang media

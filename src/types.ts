@@ -129,7 +129,9 @@ export interface Flashcard {
    * - 'reversed': hai thẻ vật lý cùng noteId, một thẻ hoán đổi front↔back.
    * - 'cloze': thẻ sinh từ clozeText, kiểm tra chỉ số clozeIndex.
    */
-  cardType?: 'basic' | 'reversed' | 'cloze';
+  cardType?: 'basic' | 'reversed' | 'cloze' | 'occlusion';
+  /** Che ảnh (image occlusion): JSON gọn {rects,activeId,header,footer} — xem src/lib/occlusion.ts. Ảnh nằm ở imageUrl. */
+  occlusion?: string;
   /** Văn bản gốc chứa cú pháp {{cN::đáp án::gợi ý}} — chỉ có ở thẻ cardType='cloze'. */
   clozeText?: string;
   /** Chỉ số cloze (N) mà thẻ này kiểm tra — chỉ có ở thẻ cardType='cloze'. */

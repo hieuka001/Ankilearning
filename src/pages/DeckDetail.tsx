@@ -66,6 +66,11 @@ import {
 } from '../lib/noteCards';
 import { validateClozeText } from '../review/cloze';
 import { matchesAnkiSearch } from '../lib/ankiSearch';
+import CustomStudyDialog from '../components/CustomStudyDialog';
+import { encodeCustomStudyParams, type CustomStudyOptions } from '../lib/customStudy';
+import OcclusionCreateDialog, { type OcclusionCreatePayload } from '../components/OcclusionCreateDialog';
+import { serializeOcclusion } from '../lib/occlusion';
+import { createNoteId } from '../lib/noteCards';
 
 const FLAG_COLORS = ['', '#ef4444', '#f97316', '#22c55e', '#3b82f6', '#ec4899', '#a855f7', '#14b8a6'];
 
@@ -115,6 +120,7 @@ interface DeckCardRowProps {
   onBury: (card: Flashcard) => void;
   onToggleSuspend: (card: Flashcard) => void;
   onCycleFlag: (card: Flashcard) => void;
+  onOcclusion?: (card: Flashcard) => void;
 }
 
 /**
@@ -133,6 +139,7 @@ const DeckCardRow = memo(function DeckCardRow({
   onBury,
   onToggleSuspend,
   onCycleFlag,
+  onOcclusion,
 }: DeckCardRowProps) {
   const schedule = normalizeCardSchedule(card);
   const due = isCardDue(card);
@@ -246,6 +253,11 @@ const DeckCardRow = memo(function DeckCardRow({
                   <Button variant="ghost" size="icon" title={card.flag ? `Cờ ${card.flag} — bấm để đổi màu cờ` : 'Gắn cờ màu'} aria-label="Gắn cờ màu" className="h-9 w-9 rounded-lg transition-colors" style={{ color: card.flag ? FLAG_COLORS[card.flag] : undefined }} onClick={() => onCycleFlag(card)}>
                     <Flag size={16} fill={card.flag ? FLAG_COLORS[card.flag] : 'none'} />
                   </Button>
+                  {(card.imageUrl || card.frontImages?.[0]) && onOcclusion && (
+                    <Button variant="ghost" size="icon" title="Tạo thẻ che ảnh từ ảnh này" aria-label="Tạo thẻ che ảnh từ ảnh này" className="h-9 w-9 text-zinc-400 hover:text-violet-600 dark:hover:text-violet-400 rounded-lg transition-colors" onClick={() => onOcclusion(card)}>
+                      <ImageIcon size={16} />
+                    </Button>
+                  )}
                   <Button variant="ghost" size="icon" title="Xóa thẻ" aria-label="Xóa thẻ" className="h-9 w-9 text-zinc-400 hover:text-red-500 rounded-lg transition-colors" onClick={() => onDelete(card.id)}>
                     <Trash2 size={16} />
                   </Button>
@@ -339,6 +351,9 @@ export default function DeckDetail({ user, profile }: DeckDetailProps) {
     leechThreshold: '',
   });
   const [isSavingDeckOptions, setIsSavingDeckOptions] = useState(false);
+  const [isCustomStudyOpen, setIsCustomStudyOpen] = useState(false);
+  const [isOcclusionOpen, setIsOcclusionOpen] = useState(false);
+  const [occlusionInitialImage, setOcclusionInitialImage] = useState('');
 
   useEffect(() => {
     if (!deckId || !user) return;
@@ -713,6 +728,7 @@ export default function DeckDetail({ user, profile }: DeckDetailProps) {
         ...(c.cardType ? { cardType: c.cardType } : {}),
         ...(c.clozeText ? { clozeText: c.clozeText } : {}),
         ...(typeof c.clozeIndex === 'number' ? { clozeIndex: c.clozeIndex } : {}),
+        ...(c.occlusion ? { occlusion: c.occlusion } : {}),
         ...(c.noteId ? { noteId: c.noteId } : {}),
         tags: c.tags,
         frontImage: c.imageUrl,
@@ -743,6 +759,45 @@ export default function DeckDetail({ user, profile }: DeckDetailProps) {
       toast.error("Lỗi khi xuất tệp Anki: " + (error.message || "Lỗi không xác định"), { id: toastId });
     } finally {
       setIsExporting(false);
+    }
+  };
+
+  const handleCustomStudyStart = (options: CustomStudyOptions) => {
+    navigate(`/study/${deckId}?custom=1&${encodeCustomStudyParams(options)}`);
+  };
+
+  const handleCreateOcclusion = async (payload: OcclusionCreatePayload) => {
+    if (!deckId || !user) return;
+    const noteId = createNoteId();
+    const groups = payload.mode === 'each'
+      ? payload.rects.map((rect) => rect.id)
+      : [undefined];
+    try {
+      await Promise.all(groups.map((activeId) => addDoc(collection(db, `decks/${deckId}/cards`), {
+        deckId,
+        ownerId: user.uid,
+        front: payload.header || 'Che ảnh — vùng tô đỏ là gì?',
+        back: payload.footer || payload.header || 'Xem vùng đã mở trên ảnh.',
+        type: 'basic',
+        cardType: 'occlusion',
+        noteId,
+        occlusion: serializeOcclusion({
+          rects: payload.rects,
+          ...(activeId ? { activeId } : {}),
+          ...(payload.header ? { header: payload.header } : {}),
+          ...(payload.footer ? { footer: payload.footer } : {}),
+        }),
+        imageUrl: payload.image,
+        tags: ['che-anh'],
+        ...createInitialCardSchedule(),
+        createdAt: new Date().toISOString(),
+      })));
+      await updateDoc(doc(db, 'decks', deckId), { cardCount: increment(groups.length) }).catch(() => undefined);
+      toast.success(`Đã tạo ${groups.length} thẻ che ảnh.`);
+    } catch (error) {
+      console.error(error);
+      toast.error('Không tạo được thẻ che ảnh — kiểm tra mạng rồi thử lại.');
+      throw error;
     }
   };
 
@@ -1319,8 +1374,31 @@ export default function DeckDetail({ user, profile }: DeckDetailProps) {
               BẮT ĐẦU HỌC
             </Button>
           </Link>
+          <Button variant="outline" className="h-10 md:h-12 rounded-xl md:rounded-2xl px-4 font-extrabold text-xs md:text-sm" onClick={() => setIsCustomStudyOpen(true)}>
+            Học tuỳ chỉnh
+          </Button>
+          {deck.ownerId === user?.uid && (
+            <Button variant="outline" className="h-10 md:h-12 rounded-xl md:rounded-2xl px-4 font-extrabold text-xs md:text-sm" onClick={() => { setOcclusionInitialImage(''); setIsOcclusionOpen(true); }}>
+              Thẻ che ảnh
+            </Button>
+          )}
         </div>
       </header>
+
+      <CustomStudyDialog
+        open={isCustomStudyOpen}
+        onClose={() => setIsCustomStudyOpen(false)}
+        cards={cards}
+        deckNameById={deck ? { [deck.id]: deck.name } : undefined}
+        onStart={handleCustomStudyStart}
+      />
+      <OcclusionCreateDialog
+        key={occlusionInitialImage.slice(0, 64) || 'upload'}
+        initialImage={occlusionInitialImage || undefined}
+        open={isOcclusionOpen}
+        onClose={() => setIsOcclusionOpen(false)}
+        onCreate={handleCreateOcclusion}
+      />
 
       {/* Edit Deck Modal */}
       <Dialog open={isEditingDeck} onOpenChange={setIsEditingDeck}>
@@ -1699,6 +1777,7 @@ export default function DeckDetail({ user, profile }: DeckDetailProps) {
               onBury={handleBuryCard}
               onToggleSuspend={handleToggleSuspendCard}
               onCycleFlag={handleCycleFlag}
+              onOcclusion={(card) => { setOcclusionInitialImage(card.imageUrl || card.frontImages?.[0] || ''); setIsOcclusionOpen(true); }}
             />
           ))}
           {cards.length === 0 && (

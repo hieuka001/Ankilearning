@@ -2,7 +2,9 @@ import { useMemo, useState, useEffect } from 'react';
 import { collection, query, where, orderBy, onSnapshot, getDocs } from 'firebase/firestore';
 import { db, auth } from '../firebase';
 import { User } from 'firebase/auth';
-import { Deck } from '../types';
+import { Deck, Flashcard } from '../types';
+import CustomStudyDialog from '../components/CustomStudyDialog';
+import { encodeCustomStudyParams, type CustomStudyOptions } from '../lib/customStudy';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -56,6 +58,31 @@ export default function Decks({ user }: DecksProps) {
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [isImporting, setIsImporting] = useState(false);
   const [deckStats, setDeckStats] = useState<Record<string, DeckStudyStats>>({});
+  const [customCards, setCustomCards] = useState<Flashcard[]>([]);
+  const [isCustomOpen, setIsCustomOpen] = useState(false);
+  const [isLoadingCustom, setIsLoadingCustom] = useState(false);
+
+  const openGlobalCustomStudy = async () => {
+    if (decks.length === 0) { toast.error('Anh chưa có bộ thẻ nào.'); return; }
+    setIsLoadingCustom(true);
+    try {
+      const groups = await Promise.all(decks.map(async (deck) => {
+        const snap = await getDocs(collection(db, `decks/${deck.id}/cards`));
+        return snap.docs.map((d) => ({ id: d.id, ...d.data(), deckId: deck.id } as Flashcard));
+      }));
+      setCustomCards(groups.flat());
+      setIsCustomOpen(true);
+    } catch {
+      toast.error('Không tải được thẻ để học tuỳ chỉnh — kiểm tra mạng rồi thử lại.');
+    } finally {
+      setIsLoadingCustom(false);
+    }
+  };
+
+  const startGlobalCustomStudy = (options: CustomStudyOptions) => {
+    const ids = decks.map((d) => d.id);
+    navigate(`/study/${ids[0]}?decks=${ids.join(',')}&custom=1&${encodeCustomStudyParams(options)}`);
+  };
   // Parent nodes ('Cha' in 'Cha::Con') are expanded by default; this set
   // holds the full names of the branches the user collapsed.
   const [collapsedNodes, setCollapsedNodes] = useState<Set<string>>(new Set());
@@ -204,6 +231,7 @@ export default function Decks({ user }: DecksProps) {
             ...(card.cardType ? { cardType: card.cardType } : {}),
             ...(card.clozeText ? { clozeText: card.clozeText } : {}),
             ...(typeof card.clozeIndex === 'number' ? { clozeIndex: card.clozeIndex } : {}),
+            ...(card.occlusion ? { occlusion: card.occlusion } : {}),
             noteType: card.noteType || '',
             noteId: card.noteId || '',
             extraFields: stripMedia ? {} : (card.extraFields || {}),
@@ -497,6 +525,14 @@ export default function Decks({ user }: DecksProps) {
               <RotateCcw className="w-4 h-4 md:w-4.5 md:h-4.5" />
               Làm mới
             </Button>
+            <Button
+              variant="outline"
+              onClick={() => void openGlobalCustomStudy()}
+              disabled={isLoadingCustom}
+              className="flex-1 md:flex-none gap-2 h-11 md:h-12 px-4 md:px-6 rounded-xl md:rounded-2xl font-bold border-zinc-200 dark:border-white/10 hover:bg-zinc-50 dark:hover:bg-white/5 transition-all dark:text-white text-xs md:text-sm"
+            >
+              Học tuỳ chỉnh
+            </Button>
             <Link to="/create-deck" className="w-full md:w-auto">
               <Button className="btn-press w-full md:w-auto bg-primary hover:bg-primary/90 gap-2 h-11 md:h-12 px-6 md:px-8 rounded-xl md:rounded-2xl font-extrabold shadow-xl shadow-primary/20 transition-all active:scale-95 text-xs md:text-sm">
                 <Plus className="w-4.5 h-4.5 md:w-5 md:h-5" />
@@ -505,6 +541,14 @@ export default function Decks({ user }: DecksProps) {
             </Link>
         </div>
       </header>
+
+      <CustomStudyDialog
+        open={isCustomOpen}
+        onClose={() => setIsCustomOpen(false)}
+        cards={customCards}
+        deckNameById={Object.fromEntries(decks.map((d) => [d.id, d.name]))}
+        onStart={startGlobalCustomStudy}
+      />
 
       <div className="flex flex-col md:flex-row gap-6 items-start md:items-center">
         <div className="relative group flex-1 w-full">
