@@ -40,7 +40,7 @@ import { ReviewCard } from '../review/ReviewCard';
 import { enqueueReviewSync, flushReviewQueue, progressDocId } from '../review/firebaseSync';
 import { cacheCards, getCachedCards, localDB, upsertCachedCard } from '../review/localDB';
 import { useScheduler } from '../review/useScheduler';
-import { speechLanguageForText } from '../lib/language';
+import { speakText } from '../lib/tts';
 
 interface StudyProps {
   user: User | null;
@@ -913,13 +913,13 @@ export default function Study({ user, profile }: StudyProps) {
   }, [currentCard, flipCard, handleRate, handleUndo, isFinished, isFlipped, loadState, ratingPreviews, undoSnapshot]);
 
   const speak = useCallback((text: string) => {
-    if (!('speechSynthesis' in window)) return;
-    window.speechSynthesis.cancel();
-    const cleanText = stripHtml(text);
-    const utterance = new SpeechSynthesisUtterance(cleanText);
-    utterance.lang = speechLanguageForText(cleanText, profile?.settings?.language || settings.language);
-    window.speechSynthesis.speak(utterance);
-  }, [profile?.settings?.language, settings.language]);
+    speakText(stripHtml(text), {
+      cloudEnabled: settings.cloudVoice,
+      voiceEn: settings.voiceEn,
+      voiceVi: settings.voiceVi,
+      rate: settings.speechRate,
+    });
+  }, [settings.cloudVoice, settings.voiceEn, settings.voiceVi, settings.speechRate]);
 
   const startReviewAll = useCallback(() => {
     reviewAllRef.current = true;

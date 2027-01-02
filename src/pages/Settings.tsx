@@ -37,6 +37,7 @@ import { Switch } from '@/components/ui/switch';
 import { db } from '../firebase';
 import { useSettings } from '../contexts/SettingsContext';
 import { AMBIENT_TRACKS, resolveAmbientTrack } from '../lib/ambientTracks';
+import { TTS_VOICE_OPTIONS, speakText, type TtsVoiceId } from '../lib/tts';
 import { playSound } from '../lib/sounds';
 import { UserProfile } from '../types';
 import { toast } from 'sonner';
@@ -943,6 +944,90 @@ export default function Settings({ user, profile, onLogout }: SettingsProps) {
                       </button>
                     );
                   })}
+                </div>
+              </div>
+            )}
+            <SettingRow
+              icon={<Volume2 className="h-4 w-4" />}
+              title="Giọng đọc đám mây"
+              description="Giọng tự nhiên, phát âm chuẩn khi đọc thẻ; đoạn đã đọc được lưu lại để phát ngay lần sau. Tắt để dùng giọng có sẵn của máy."
+              action={<Switch checked={settings.cloudVoice} onCheckedChange={(val) => updateSettings({ cloudVoice: val })} />}
+            />
+            {settings.cloudVoice && (
+              <div className="py-5">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div>
+                    <p className="text-sm font-semibold text-zinc-950 dark:text-white">Giọng tiếng Anh</p>
+                    <div className="mt-2 flex items-center gap-2">
+                      <select
+                        value={settings.voiceEn}
+                        onChange={(event) => updateSettings({ voiceEn: event.target.value as TtsVoiceId })}
+                        className="h-10 min-w-40 rounded-lg border border-zinc-200 bg-white px-3 text-sm font-semibold text-zinc-900 outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20 dark:border-white/10 dark:bg-white/5 dark:text-white"
+                        aria-label="Chọn giọng tiếng Anh"
+                      >
+                        {TTS_VOICE_OPTIONS.filter((option) => option.lang === 'en').map((option) => (
+                          <option key={option.id} value={option.id}>{option.label}</option>
+                        ))}
+                      </select>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        className="h-10"
+                        onClick={() => speakText('The patient has a fractured radius and needs surgery.', {
+                          cloudEnabled: true,
+                          voiceEn: settings.voiceEn,
+                          voiceVi: settings.voiceVi,
+                          rate: settings.speechRate,
+                        })}
+                      >
+                        <Play className="h-3.5 w-3.5" /> Nghe thử
+                      </Button>
+                    </div>
+                  </div>
+                  <div>
+                    <p className="text-sm font-semibold text-zinc-950 dark:text-white">Giọng tiếng Việt</p>
+                    <div className="mt-2 flex items-center gap-2">
+                      <select
+                        value={settings.voiceVi}
+                        onChange={(event) => updateSettings({ voiceVi: event.target.value as TtsVoiceId })}
+                        className="h-10 min-w-40 rounded-lg border border-zinc-200 bg-white px-3 text-sm font-semibold text-zinc-900 outline-none transition focus:border-primary focus:ring-2 focus:ring-primary/20 dark:border-white/10 dark:bg-white/5 dark:text-white"
+                        aria-label="Chọn giọng tiếng Việt"
+                      >
+                        {TTS_VOICE_OPTIONS.filter((option) => option.lang === 'vi').map((option) => (
+                          <option key={option.id} value={option.id}>{option.label}</option>
+                        ))}
+                      </select>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        className="h-10"
+                        onClick={() => speakText('Bệnh nhân bị gãy đầu dưới xương quay, cần phẫu thuật kết hợp xương.', {
+                          cloudEnabled: true,
+                          voiceEn: settings.voiceEn,
+                          voiceVi: settings.voiceVi,
+                          rate: settings.speechRate,
+                        })}
+                      >
+                        <Play className="h-3.5 w-3.5" /> Nghe thử
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+                <div className="mt-5">
+                  <div className="mb-3 flex items-center justify-between gap-4">
+                    <p className="text-sm font-semibold text-zinc-950 dark:text-white">Tốc độ đọc</p>
+                    <span className="font-mono text-sm font-semibold text-zinc-950 dark:text-white">{settings.speechRate.toFixed(2)}×</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="70"
+                    max="130"
+                    step="5"
+                    value={Math.round(settings.speechRate * 100)}
+                    onChange={(event) => updateSettings({ speechRate: Number(event.target.value) / 100 })}
+                    className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-zinc-200 accent-primary dark:bg-white/10"
+                    aria-label="Tốc độ đọc"
+                  />
                 </div>
               </div>
             )}

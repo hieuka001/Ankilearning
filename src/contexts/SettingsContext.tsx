@@ -13,6 +13,7 @@ import {
   type SchedulerConfig,
 } from '../lib/spacedRepetition';
 import { DEFAULT_AMBIENT_TRACK_ID, isAmbientTrackId } from '../lib/ambientTracks';
+import { isTtsVoiceId, type TtsVoiceId } from '../lib/tts';
 
 export type ThemePreference = 'light' | 'dark' | 'system';
 
@@ -27,6 +28,12 @@ interface Settings {
   backgroundMusicTrack: string;
   volume: number;
   language: string;
+  /** Giọng đọc đám mây (tắt = giọng có sẵn của máy). */
+  cloudVoice: boolean;
+  voiceEn: TtsVoiceId;
+  voiceVi: TtsVoiceId;
+  /** Tốc độ đọc thẻ: 0.7 - 1.3. */
+  speechRate: number;
   /**
    * Session-only mirrors of the Gemini keys. The canonical copies live in
    * the Firestore profile; they are NEVER written to localStorage anymore.
@@ -56,6 +63,10 @@ const defaultSettings: Settings = {
   backgroundMusicTrack: DEFAULT_AMBIENT_TRACK_ID,
   volume: 0.5,
   language: 'vi',
+  cloudVoice: true,
+  voiceEn: 'en-female',
+  voiceVi: 'vi-female',
+  speechRate: 1,
   geminiApiKey: '',
   aiApiKey: '',
   studyReminder: {
@@ -108,6 +119,13 @@ const readSavedSettings = (): Settings => {
         ? parsed.backgroundMusicTrack
         : defaultSettings.backgroundMusicTrack,
       volume: typeof parsed.volume === 'number' ? Math.min(Math.max(parsed.volume, 0), 1) : defaultSettings.volume,
+      cloudVoice: typeof parsed.cloudVoice === 'boolean' ? parsed.cloudVoice : defaultSettings.cloudVoice,
+      voiceEn: isTtsVoiceId(parsed.voiceEn) ? parsed.voiceEn : defaultSettings.voiceEn,
+      voiceVi: isTtsVoiceId(parsed.voiceVi) ? parsed.voiceVi : defaultSettings.voiceVi,
+      speechRate:
+        typeof parsed.speechRate === 'number'
+          ? Math.min(Math.max(parsed.speechRate, 0.7), 1.3)
+          : defaultSettings.speechRate,
       scheduler: normalizeSchedulerConfig(parsed.scheduler),
     };
   } catch {

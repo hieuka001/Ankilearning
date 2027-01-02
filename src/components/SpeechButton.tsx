@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Volume2, VolumeX, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { speechLanguageForText } from '../lib/language';
+import { useSettings } from '../contexts/SettingsContext';
+import { speakText } from '../lib/tts';
 
 interface SpeechButtonProps {
   text: string;
@@ -11,39 +12,26 @@ interface SpeechButtonProps {
 }
 
 const SpeechButton: React.FC<SpeechButtonProps> = ({ text, className, size = 'icon', variant = 'ghost' }) => {
-  const [isPlaying, setIsPlaying] = useState(false);
+  const { settings } = useSettings();
+  const [state, setState] = useState<'idle' | 'loading' | 'playing'>('idle');
+  const stopRef = useRef<(() => void) | null>(null);
 
-  const speak = () => {
-    if ('speechSynthesis' in window) {
-      // Cancel any ongoing speech
-      window.speechSynthesis.cancel();
+  useEffect(() => () => stopRef.current?.(), []);
 
-      // Strip markdown syntax for cleaner speech
-      const cleanText = text
-        .replace(/(\*\*|__)(.*?)\1/g, '$2') // Bold
-        .replace(/(\*|_)(.*?)\1/g, '$2')    // Italic
-        .replace(/\[(.*?)\]\(.*?\)/g, '$1') // Links
-        .replace(/#+\s+(.*)/g, '$1')        // Headers
-        .replace(/`{1,3}.*?`{1,3}/g, '')    // Code
-        .replace(/>\s+(.*)/g, '$1');        // Blockquotes
-
-      const utterance = new SpeechSynthesisUtterance(cleanText);
-      
-      // Auto-detect language: Check if text contains Vietnamese specific characters
-      const containsVietnamese = /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i.test(cleanText);
-      utterance.lang = speechLanguageForText(cleanText, 'vi');
-
-      utterance.onstart = () => setIsPlaying(true);
-      utterance.onend = () => setIsPlaying(false);
-      utterance.onerror = () => setIsPlaying(false);
-
-      window.speechSynthesis.speak(utterance);
+  const toggle = () => {
+    if (state !== 'idle') {
+      stopRef.current?.();
+      stopRef.current = null;
+      setState('idle');
+      return;
     }
-  };
-
-  const stop = () => {
-    window.speechSynthesis.cancel();
-    setIsPlaying(false);
+    stopRef.current = speakText(text, {
+      cloudEnabled: settings.cloudVoice,
+      voiceEn: settings.voiceEn,
+      voiceVi: settings.voiceVi,
+      rate: settings.speechRate,
+      onStateChange: setState,
+    });
   };
 
   return (
@@ -52,12 +40,15 @@ const SpeechButton: React.FC<SpeechButtonProps> = ({ text, className, size = 'ic
       size={size}
       onClick={(e) => {
         e.stopPropagation();
-        isPlaying ? stop() : speak();
+        toggle();
       }}
       className={`${className} transition-all active:scale-90`}
-      title={isPlaying ? "Dừng" : "Phát âm thanh"}
+      title={state === 'idle' ? 'Phát âm thanh' : 'Dừng'}
+      aria-label={state === 'idle' ? 'Phát âm thanh' : 'Dừng đọc'}
     >
-      {isPlaying ? (
+      {state === 'loading' ? (
+        <Loader2 className="w-4 h-4 animate-spin text-primary" />
+      ) : state === 'playing' ? (
         <VolumeX className="w-4 h-4 text-primary animate-pulse" />
       ) : (
         <Volume2 className="w-4 h-4" />
