@@ -14,6 +14,7 @@ import { Button } from '@/components/ui/button';
 import { useGestureSwipe } from './useGestureSwipe';
 import { clozeToPlainText, parseClozeText, renderClozeBack, renderClozeFront } from './cloze';
 import { cleanAnkiTemplateSyntax, extractCardHint, removeHintFromHtml } from '../lib/ankiContent';
+import { checkTypeAnswer } from '../lib/typeAnswer';
 
 interface RatingPreview {
   rating: SchedulerRating;
@@ -390,6 +391,18 @@ export const ReviewCard = memo(function ReviewCard({
   useEffect(() => {
     setHintShown(false);
   }, [card.id]);
+  // Gõ đáp án kiểu Anki {{type:...}}: bật/tắt nhớ trong máy, thẻ mới xoá ô gõ.
+  const [typeMode, setTypeMode] = useState(() => {
+    try { return localStorage.getItem('ankilearning:type-answer') === '1'; } catch { return false; }
+  });
+  const [typed, setTyped] = useState('');
+  useEffect(() => { setTyped(''); }, [card.id]);
+  const toggleTypeMode = useCallback(() => {
+    setTypeMode((v) => {
+      try { localStorage.setItem('ankilearning:type-answer', v ? '0' : '1'); } catch { /* ignore */ }
+      return !v;
+    });
+  }, []);
   const frontHtml = useMemo(
     () => sanitizeReviewHtml(removeHintFromHtml(contentForSide(card, false), cardHint)),
     [card, cardHint],
@@ -399,6 +412,21 @@ export const ReviewCard = memo(function ReviewCard({
     [card, hasFlipped],
   );
   const typeChip = cardTypeChipLabel(card);
+  // MathJax/LaTeX: chỉ tải khi thẻ thật sự chứa công thức.
+  useEffect(() => {
+    const html = frontHtml + backHtml;
+    if (!/\\\(|\\\[|\$\$/.test(html)) return;
+    const w = window as unknown as { MathJax?: { typesetPromise?: () => Promise<void> } };
+    const typeset = () => { w.MathJax?.typesetPromise?.().catch(() => undefined); };
+    if (w.MathJax?.typesetPromise) { typeset(); return; }
+    if (document.getElementById('mathjax-script')) return;
+    const script = document.createElement('script');
+    script.id = 'mathjax-script';
+    script.src = 'https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js';
+    script.async = true;
+    script.onload = typeset;
+    document.head.appendChild(script);
+  }, [frontHtml, backHtml]);
 
   const handleRate = useCallback((rating: SchedulerRating) => {
     if (busy) return;
@@ -625,6 +653,29 @@ export const ReviewCard = memo(function ReviewCard({
             onRate={handleRate}
           />
         ))}
+      </div>
+
+      <div className="w-full max-w-[420px]">
+        <button type="button" onClick={toggleTypeMode}
+          className="mb-2 rounded-full border border-zinc-200 px-3 py-1.5 text-xs font-semibold text-zinc-500 dark:border-white/10 dark:text-zinc-400">
+          Gõ đáp án: {typeMode ? 'Bật' : 'Tắt'}
+        </button>
+        {typeMode && !isFlipped && (
+          <input value={typed} onChange={(e) => setTyped(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); onFlip(); } }}
+            placeholder="Gõ đáp án của anh rồi Enter để lật thẻ..."
+            className="h-12 w-full rounded-xl border border-zinc-200 bg-white px-4 text-base font-semibold dark:border-white/10 dark:bg-zinc-900" />
+        )}
+        {typeMode && isFlipped && typed.trim() && (() => {
+          const r = checkTypeAnswer(typed, card.back || '');
+          return (
+            <p className={`rounded-xl px-4 py-3 text-center text-base font-bold ${r.correct ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/15 dark:text-emerald-200' : 'bg-rose-100 text-rose-800 dark:bg-rose-500/15 dark:text-rose-200'}`}>
+              {r.correct ? 'Đúng rồi anh!' : <>Chưa đúng — đáp án: {r.chars.map((c, i) => (
+                <span key={i} className={c.ok ? '' : 'underline decoration-2'}>{c.ch}</span>
+              ))}</>}
+            </p>
+          );
+        })()}
       </div>
 
       <p className="w-full max-w-[420px] text-center text-[11px] leading-4 text-zinc-400 dark:text-zinc-500">

@@ -161,6 +161,8 @@ export interface Flashcard {
   reps?: number;
   suspended?: boolean;
   buriedUntil?: string;
+  /** Cờ màu kiểu Anki: 0 = không cờ, 1-7 = đỏ/cam/xanh lá/xanh dương/hồng/tím/xanh ngọc. */
+  flag?: number;
   siblingKey?: string;
   noteId?: string;
   clozeGroupId?: string;

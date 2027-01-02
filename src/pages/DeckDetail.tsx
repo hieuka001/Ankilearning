@@ -37,7 +37,8 @@ import {
   CheckCheck,
   Tag,
   ArrowRightLeft,
-  Upload
+  Upload,
+  Flag
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { format } from 'date-fns';
@@ -64,6 +65,9 @@ import {
   type NoteDraft,
 } from '../lib/noteCards';
 import { validateClozeText } from '../review/cloze';
+import { matchesAnkiSearch } from '../lib/ankiSearch';
+
+const FLAG_COLORS = ['', '#ef4444', '#f97316', '#22c55e', '#3b82f6', '#ec4899', '#a855f7', '#14b8a6'];
 
 interface DeckDetailProps {
   user: User | null;
@@ -110,6 +114,7 @@ interface DeckCardRowProps {
   onDelete: (cardId: string) => void;
   onBury: (card: Flashcard) => void;
   onToggleSuspend: (card: Flashcard) => void;
+  onCycleFlag: (card: Flashcard) => void;
 }
 
 /**
@@ -127,6 +132,7 @@ const DeckCardRow = memo(function DeckCardRow({
   onDelete,
   onBury,
   onToggleSuspend,
+  onCycleFlag,
 }: DeckCardRowProps) {
   const schedule = normalizeCardSchedule(card);
   const due = isCardDue(card);
@@ -236,6 +242,9 @@ const DeckCardRow = memo(function DeckCardRow({
                   </Button>
                   <Button variant="ghost" size="icon" title="Tạm dừng thẻ" aria-label="Tạm dừng thẻ" className="h-9 w-9 text-zinc-400 hover:text-amber-600 dark:hover:text-amber-400 rounded-lg transition-colors" onClick={() => onToggleSuspend(card)}>
                     <Lock size={16} />
+                  </Button>
+                  <Button variant="ghost" size="icon" title={card.flag ? `Cờ ${card.flag} — bấm để đổi màu cờ` : 'Gắn cờ màu'} aria-label="Gắn cờ màu" className="h-9 w-9 rounded-lg transition-colors" style={{ color: card.flag ? FLAG_COLORS[card.flag] : undefined }} onClick={() => onCycleFlag(card)}>
+                    <Flag size={16} fill={card.flag ? FLAG_COLORS[card.flag] : 'none'} />
                   </Button>
                   <Button variant="ghost" size="icon" title="Xóa thẻ" aria-label="Xóa thẻ" className="h-9 w-9 text-zinc-400 hover:text-red-500 rounded-lg transition-colors" onClick={() => onDelete(card.id)}>
                     <Trash2 size={16} />
@@ -504,6 +513,13 @@ export default function DeckDetail({ user, profile }: DeckDetailProps) {
       buriedUntil: currentlyBuried ? '' : tomorrow.toISOString(),
     });
     toast.success(currentlyBuried ? 'Đã bỏ hoãn thẻ.' : 'Đã hoãn thẻ đến ngày mai.');
+  }, [deckId]);
+
+  const handleCycleFlag = useCallback(async (card: Flashcard) => {
+    if (!deckId) return;
+    const next = ((card.flag || 0) + 1) % 8;
+    await updateDoc(doc(db, `decks/${deckId}/cards`, card.id), { flag: next });
+    toast.success(next ? `Đã gắn cờ màu ${next}. Tìm bằng flag:${next}` : 'Đã bỏ cờ.');
   }, [deckId]);
 
   const handleAddCard = async () => {
@@ -912,10 +928,13 @@ export default function DeckDetail({ user, profile }: DeckDetailProps) {
   // Client-side search + status filter over the already-loaded cards.
   // "Thẻ khó" follows the scheduler's leech rule: lapses >= leechThreshold.
   const filteredCards = useMemo(() => {
-    const term = cardSearch.trim().toLowerCase();
+    const term = cardSearch.trim();
     const now = new Date();
     return cards.filter((card) => {
-      if (term && !`${card.front} ${card.back}`.toLowerCase().includes(term)) return false;
+      if (term && !matchesAnkiSearch(card, term, {
+        deckName: deck?.name, isDue: isCardDue,
+        isBuried: (c) => isCardBuried(c, now), leechThreshold, now,
+      })) return false;
       switch (cardFilter) {
         case 'due':
           return isCardDue(card);
@@ -929,7 +948,7 @@ export default function DeckDetail({ user, profile }: DeckDetailProps) {
           return true;
       }
     });
-  }, [cards, cardSearch, cardFilter, leechThreshold]);
+  }, [cards, cardSearch, cardFilter, leechThreshold, deck?.name]);
 
   const filterCounts: Record<CardFilter, number> = {
     all: cards.length,
@@ -1589,7 +1608,7 @@ export default function DeckDetail({ user, profile }: DeckDetailProps) {
           <div className="relative flex-1 w-full">
             <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-400" size={18} />
             <Input
-              placeholder="Tìm thẻ theo nội dung mặt trước / mặt sau..."
+              placeholder="Tìm thẻ: từ khoá, tag:x, is:due, flag:1, prop:lapses>=3, -loại trừ..."
               value={cardSearch}
               onChange={(e) => setCardSearch(e.target.value)}
               className="pl-11 h-12 rounded-xl bg-white dark:bg-white/5 border-zinc-200 dark:border-white/10 dark:text-white"
@@ -1679,6 +1698,7 @@ export default function DeckDetail({ user, profile }: DeckDetailProps) {
               onDelete={handleDeleteCard}
               onBury={handleBuryCard}
               onToggleSuspend={handleToggleSuspendCard}
+              onCycleFlag={handleCycleFlag}
             />
           ))}
           {cards.length === 0 && (
